@@ -5065,6 +5065,10 @@ const assemblyEmployees = createAssemblyEmployeeWorkflow(pool, {
   isEmployeeShopsReady: () => isEmployeeShopsReady(),
 });
 
+/** Manager-only Assembly Duration correction (start time). Never touches labor hours. */
+const { createAssemblyDurationCorrection } = require('./scripts/assembly-duration-correction');
+const assemblyDurationCorrection = createAssemblyDurationCorrection(pool, { nowIso });
+
 /** Temporary Dome Shop Start handoff (close prior labor/memberships; never touches home team_members). */
 const { createPhase3EmployeeClaim } = require('./scripts/phase3-employee-claim');
 const phase3Claim = createPhase3EmployeeClaim(pool, { nowIso, phase2 });
@@ -8043,6 +8047,72 @@ app.patch('/api/manager/sessions/:id/times', async (req, res) => {
   } catch (err) {
     console.error('[manager session times]', err);
     return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not edit session times.' });
+  }
+});
+
+/** Manager-only: correct Assembly Duration (hours+minutes). Does not change labor hours. */
+app.post('/api/manager/tanks/:id/assembly-duration-correction', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) {
+    return res.status(401).json({ ok: false, error: 'not_authenticated', message: 'Manager login required.' });
+  }
+  if (!isRoleAllowed(auth.role, [ROLE.MANAGER])) {
+    return res.status(403).json({ ok: false, error: 'forbidden', message: 'Managers only.' });
+  }
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ ok: false, error: 'invalid_id', message: 'Invalid tank id.' });
+  }
+  const body = req.body || {};
+  try {
+    const result = await assemblyDurationCorrection.correctDuration(
+      id,
+      {
+        duration_hours: body.duration_hours != null ? body.duration_hours : body.hours,
+        duration_minutes: body.duration_minutes != null ? body.duration_minutes : body.minutes,
+        reason: body.reason || body.edit_reason,
+      },
+      {
+        user_id: auth.id || auth.user_id || null,
+        name: auth.name || auth.username || 'Manager',
+      }
+    );
+    if (!result.ok) return res.status(result.status || 400).json(result.body || result);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[manager assembly duration correction]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not correct Assembly Duration.',
+    });
+  }
+});
+
+/** Manager-only: Assembly Duration correction history (append-only). */
+app.get('/api/manager/tanks/:id/assembly-duration-corrections', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) {
+    return res.status(401).json({ ok: false, error: 'not_authenticated', message: 'Manager login required.' });
+  }
+  if (!isRoleAllowed(auth.role, [ROLE.MANAGER])) {
+    return res.status(403).json({ ok: false, error: 'forbidden', message: 'Managers only.' });
+  }
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ ok: false, error: 'invalid_id', message: 'Invalid tank id.' });
+  }
+  try {
+    const result = await assemblyDurationCorrection.listCorrections(id);
+    if (!result.ok) return res.status(result.status || 400).json(result.body || result);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[manager assembly duration corrections]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not load Assembly Duration correction history.',
+    });
   }
 });
 
@@ -11463,6 +11533,9 @@ async function getTankReportPayload(id) {
       fab_completed_at: tank.fab_completed_at || null,
       assembly_started_at: tank.assembly_started_at || null,
       assembly_completed_at: tank.assembly_completed_at || null,
+      assembly_removed_at: tank.assembly_removed_at || null,
+      assembly_restored_at: tank.assembly_restored_at || null,
+      status: tank.status || null,
       assembly_team_id: tank.assembly_team_id != null ? Number(tank.assembly_team_id) : null,
       qa_started_at: tank.qa_started_at || null,
       qa_completed_at: tank.qa_completed_at || null,

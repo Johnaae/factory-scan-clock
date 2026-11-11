@@ -787,6 +787,37 @@ async function openCreate(teamId) {
   }, 50);
 }
 
+function forceIdentifierUppercase(input) {
+  if (!input) return;
+  const start = input.selectionStart;
+  const end = input.selectionEnd;
+  const next = String(input.value || '').toUpperCase();
+  if (input.value === next) return;
+  input.value = next;
+  // Keep caret stable while converting typed/pasted characters.
+  if (typeof start === 'number' && typeof end === 'number' && document.activeElement === input) {
+    try {
+      input.setSelectionRange(start, end);
+    } catch (_err) {
+      /* ignore */
+    }
+  }
+}
+
+function bindIdentifierUppercase(input) {
+  if (!input || input.dataset.upperBound === '1') return;
+  input.dataset.upperBound = '1';
+  input.autocapitalize = 'characters';
+  const apply = () => forceIdentifierUppercase(input);
+  input.addEventListener('input', apply);
+  input.addEventListener('change', apply);
+  input.addEventListener('blur', apply);
+  input.addEventListener('paste', () => {
+    // Paste inserts after this handler returns — normalize on next tick.
+    setTimeout(apply, 0);
+  });
+}
+
 async function submitCreate(ev) {
   ev.preventDefault();
   if (busy) return;
@@ -807,11 +838,12 @@ async function submitCreate(ev) {
     setModalError(els.createError, tr('dk.create.tooMany', { max: maxFabricators() }));
     return;
   }
+  forceIdentifierUppercase(els.createNumber);
   busy = true;
   try {
     const body = {
       action: 'create_dome',
-      dome_number: els.createNumber.value,
+      dome_number: String(els.createNumber.value || '').trim().toUpperCase(),
       dome_type: createState.type,
       diameter_ft: createState.diameter,
       fabricator_ids: ids,
@@ -1036,11 +1068,14 @@ async function submitBhCreate(ev) {
     setModalError(els.bhCreateError, tr('dk.create.tooMany', { max: maxFabricators() }));
     return;
   }
+  forceIdentifierUppercase(els.bhCreateNumber);
   busy = true;
   try {
     const { data } = await postAction({
       action: 'create_bulkhead',
-      bulkhead_number: els.bhCreateNumber.value,
+      bulkhead_number: String((els.bhCreateNumber && els.bhCreateNumber.value) || '')
+        .trim()
+        .toUpperCase(),
       bulkhead_type: bhCreateState.type,
       diameter_ft: bhCreateState.diameter,
       worker_ids: ids,
@@ -1240,6 +1275,8 @@ function bindModals() {
   );
   els.createForm.addEventListener('submit', (ev) => void submitCreate(ev));
   if (els.bhCreateForm) els.bhCreateForm.addEventListener('submit', (ev) => void submitBhCreate(ev));
+  bindIdentifierUppercase(els.createNumber);
+  bindIdentifierUppercase(els.bhCreateNumber);
   els.completeForm.addEventListener('submit', (ev) => void submitComplete(ev));
   els.fabsForm.addEventListener('submit', (ev) => void submitFabs(ev));
   els.outList.addEventListener('click', (ev) => {

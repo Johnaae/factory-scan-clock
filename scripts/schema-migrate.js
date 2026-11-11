@@ -858,11 +858,62 @@ UPDATE machines SET workflow = 'winding' WHERE workflow = 'winding' OR name ILIK
   }
 
   await ensureEmployeeShopsSchema(client, log);
+  await ensureAssemblyDurationCorrectionsSchema(client, log);
   await ensurePhase3DomeSchema(client, log);
   await ensurePhase3DomeSoftDelete(client, log);
   await ensurePhase3DomePieceInstall(client, log);
   await ensurePhase3BulkheadSchema(client, log);
   await ensurePhase3BulkheadSpecColumns(client, log);
+}
+
+/**
+ * Manager-only Assembly Duration correction audit (append-only).
+ * Does not alter existing tank rows. Mirrors migrate-assembly-duration-corrections.sql.
+ */
+const ASSEMBLY_DURATION_CORRECTIONS_SQL = `
+CREATE TABLE IF NOT EXISTS assembly_duration_corrections (
+  id BIGSERIAL PRIMARY KEY,
+  tank_id BIGINT NOT NULL REFERENCES tanks(id) ON DELETE CASCADE,
+  tank_number TEXT NOT NULL,
+  department TEXT NOT NULL DEFAULT 'Assembly',
+  previous_started_at TIMESTAMPTZ NOT NULL,
+  corrected_started_at TIMESTAMPTZ NOT NULL,
+  previous_finished_at TIMESTAMPTZ,
+  previous_duration_ms BIGINT NOT NULL,
+  corrected_duration_ms BIGINT NOT NULL,
+  method TEXT NOT NULL DEFAULT 'correct_duration'
+    CHECK (method IN ('correct_duration', 'correct_start_time')),
+  reason TEXT NOT NULL,
+  corrected_by_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  corrected_by_name TEXT,
+  corrected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  details JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_assembly_duration_corrections_tank
+  ON assembly_duration_corrections (tank_id, corrected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_assembly_duration_corrections_when
+  ON assembly_duration_corrections (corrected_at DESC);
+`;
+
+async function ensureAssemblyDurationCorrectionsSchema(client, log = console) {
+  try {
+    await client.query(ASSEMBLY_DURATION_CORRECTIONS_SQL);
+    // Local DBs created with the first Method-A-only CHECK need an additive widen.
+    await client.query(`
+      DO $$
+      BEGIN
+        ALTER TABLE assembly_duration_corrections
+          DROP CONSTRAINT IF EXISTS assembly_duration_corrections_method_check;
+        ALTER TABLE assembly_duration_corrections
+          ADD CONSTRAINT assembly_duration_corrections_method_check
+          CHECK (method IN ('correct_duration', 'correct_start_time'));
+      EXCEPTION WHEN undefined_table THEN
+        NULL;
+      END $$;
+    `);
+  } catch (err) {
+    log.warn('[migration] assembly_duration_corrections (noncritical):', err.message);
+  }
 }
 
 /**
@@ -1408,6 +1459,7 @@ async function runSchemaMigration(client, options = {}) {
     }
 
     await ensureEmployeeShopsSchema(client, log);
+    await ensureAssemblyDurationCorrectionsSchema(client, log);
     await ensurePhase3DomeSchema(client, log);
     await ensurePhase3DomeSoftDelete(client, log);
     await ensurePhase3DomePieceInstall(client, log);
@@ -1452,6 +1504,8 @@ module.exports = {
   runAdditiveSchemaPass,
   ensureEmployeeShopsSchema,
   EMPLOYEE_SHOPS_SQL,
+  ensureAssemblyDurationCorrectionsSchema,
+  ASSEMBLY_DURATION_CORRECTIONS_SQL,
   ensurePhase3DomeSchema,
   ensurePhase3DomeSoftDelete,
   ensurePhase3DomePieceInstall,

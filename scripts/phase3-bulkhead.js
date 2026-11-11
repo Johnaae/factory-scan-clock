@@ -31,6 +31,7 @@ function normalizeNumber(raw) {
   return String(raw == null ? '' : raw)
     .replace(/\s+/g, ' ')
     .trim()
+    .toUpperCase()
     .slice(0, 40);
 }
 
@@ -1561,4 +1562,4 @@ function createPhase3Bulkhead(pool, helpers = {}) {
   }
 }
 
-module.exports = { createPhase3Bulkhead, MAX_WORKERS };
+module.exports = { createPhase3Bulkhead, MAX_WORKERS, normalizeNumber };

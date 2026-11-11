@@ -60,6 +60,7 @@ function normalizeDomeNumber(raw) {
   return String(raw == null ? '' : raw)
     .replace(/\s+/g, ' ')
     .trim()
+    .toUpperCase()
     .slice(0, 40);
 }
 

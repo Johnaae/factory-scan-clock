@@ -430,6 +430,78 @@
       </div>
     </div>
 
+    <div id="asmDurationCorrectBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
+      <div class="modal" role="document">
+        <div class="modal-head">
+          <h3 class="modal-title">Correct Assembly Duration</h3>
+          <button id="btnCloseAsmDurationCorrect" class="btn btn-sm" type="button">Close</button>
+        </div>
+        <div class="modal-body">
+          <p class="muted" id="asmDurationCorrectIntro">
+            Enter the intended Assembly Duration in hours and minutes. Employee labor hours are not changed.
+          </p>
+          <div class="tank-lifecycle-grid" style="margin-bottom:12px">
+            <div class="tank-lifecycle-item">
+              <div class="tank-lifecycle-label">Tank Number</div>
+              <div class="tank-lifecycle-value" id="asmDurationCorrectTank">—</div>
+            </div>
+            <div class="tank-lifecycle-item">
+              <div class="tank-lifecycle-label">Department</div>
+              <div class="tank-lifecycle-value">Assembly</div>
+            </div>
+            <div class="tank-lifecycle-item">
+              <div class="tank-lifecycle-label">Current Assembly Start</div>
+              <div class="tank-lifecycle-value" id="asmDurationCorrectCurrentStart">—</div>
+            </div>
+            <div class="tank-lifecycle-item">
+              <div class="tank-lifecycle-label">Current Assembly Finish</div>
+              <div class="tank-lifecycle-value" id="asmDurationCorrectCurrentFinish">—</div>
+            </div>
+            <div class="tank-lifecycle-item">
+              <div class="tank-lifecycle-label">Current Assembly Duration</div>
+              <div class="tank-lifecycle-value" id="asmDurationCorrectCurrentDuration">—</div>
+            </div>
+          </div>
+          <label class="field">
+            <span>Correction method</span>
+            <input type="text" value="Correct Duration (hours and minutes)" disabled />
+          </label>
+          <div class="toolbar" style="gap:8px;flex-wrap:wrap;margin:8px 0">
+            <label class="field" style="flex:1;min-width:120px">
+              <span>New Duration Hours</span>
+              <input type="number" id="asmDurationCorrectHours" min="0" step="1" required />
+            </label>
+            <label class="field" style="flex:1;min-width:120px">
+              <span>New Duration Minutes (0–59)</span>
+              <input type="number" id="asmDurationCorrectMinutes" min="0" max="59" step="1" required />
+            </label>
+          </div>
+          <p class="muted" id="asmDurationCorrectPreview">Preview: —</p>
+          <label class="field">
+            <span>Reason for correction (required)</span>
+            <textarea id="asmDurationCorrectReason" rows="3" maxlength="2000" required placeholder="Example: Tank was confirmed too early before the shift started."></textarea>
+          </label>
+          <p class="muted" id="asmDurationCorrectHint"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn" id="btnCancelAsmDurationCorrect">Cancel</button>
+          <button type="button" class="btn btn-primary" id="btnSaveAsmDurationCorrect">Save Correction</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="asmDurationHistoryBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
+      <div class="modal modal-wide" role="document">
+        <div class="modal-head">
+          <h3 class="modal-title" id="asmDurationHistoryTitle">Assembly Duration Correction History</h3>
+          <button id="btnCloseAsmDurationHistory" class="btn btn-sm" type="button">Close</button>
+        </div>
+        <div class="modal-body" id="asmDurationHistoryBody">
+          <p class="muted">Loading…</p>
+        </div>
+      </div>
+    </div>
+
     <div id="tankEditBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
       <div class="modal modal-wide tank-edit-modal" role="document">
         <div class="modal-head">

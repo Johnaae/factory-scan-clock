@@ -2224,6 +2224,24 @@ function renderTankReport(data) {
             <span class="tank-report-dept-meta">Duration: ${escapeHtml(assemblyDurationDisplay)} | Labor: ${escapeHtml(assemblyLaborDisplay)}</span>
           </summary>
           <div class="tank-report-dept-body">
+            ${
+              at && at.assembly_started_at
+                ? `<div class="toolbar" style="margin:0 0 12px;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-sm" id="btnCorrectAsmDuration"
+                data-tank-id="${Number(tank.id)}"
+                data-tank-number="${escapeHtml(tank.tank_number || '')}"
+                data-started-at="${escapeHtml(at.assembly_started_at || '')}"
+                data-finished-at="${escapeHtml(at.assembly_completed_at || '')}"
+                data-removed-at="${escapeHtml(at.assembly_removed_at || '')}"
+                data-status="${escapeHtml(String(tank.status || at.status || ''))}"
+                data-duration-display="${escapeHtml(assemblyDurationDisplay)}"
+                data-fab-completed-at="${escapeHtml(at.fab_completed_at || '')}">Correct Duration</button>
+              <button type="button" class="btn btn-sm" id="btnViewAsmDurationHistory"
+                data-tank-id="${Number(tank.id)}"
+                data-tank-number="${escapeHtml(tank.tank_number || '')}">View Correction History</button>
+            </div>`
+                : ''
+            }
             <div class="tank-lifecycle-grid">
               <div class="tank-lifecycle-item">
                 <div class="tank-lifecycle-label">Assembly Status</div>
@@ -2448,7 +2466,243 @@ async function openTankReport(id) {
       openEditor({ tankId: Number(editPhaseBtn.getAttribute('data-tank-id')) });
     });
   }
+  const correctAsmBtn = tankReportBody.querySelector('#btnCorrectAsmDuration');
+  if (correctAsmBtn) {
+    correctAsmBtn.addEventListener('click', () => openAsmDurationCorrectModal(correctAsmBtn));
+  }
+  const historyAsmBtn = tankReportBody.querySelector('#btnViewAsmDurationHistory');
+  if (historyAsmBtn) {
+    historyAsmBtn.addEventListener('click', () => void openAsmDurationHistoryModal(historyAsmBtn));
+  }
 }
+
+function asmParseDurationDisplay(display) {
+  const raw = String(display || '').trim().toLowerCase();
+  const m = raw.match(/^(\d+)\s*h\s*(\d+)\s*m/);
+  if (m) return { hours: Number(m[1]), minutes: Number(m[2]) };
+  return { hours: 0, minutes: 0 };
+}
+
+function asmReadDurationInputs() {
+  const hoursEl = document.getElementById('asmDurationCorrectHours');
+  const minutesEl = document.getElementById('asmDurationCorrectMinutes');
+  const hours = Number(hoursEl && hoursEl.value);
+  const minutes = Number(minutesEl && minutesEl.value);
+  if (!Number.isInteger(hours) || hours < 0) return null;
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 59) return null;
+  if (hours === 0 && minutes === 0) return null;
+  return { hours, minutes, ms: hours * 3600000 + minutes * 60000 };
+}
+
+let pendingAsmDurationCorrect = null;
+
+function closeAsmDurationCorrectModal() {
+  pendingAsmDurationCorrect = null;
+  const backdrop = document.getElementById('asmDurationCorrectBackdrop');
+  if (!backdrop) return;
+  backdrop.classList.remove('show');
+  backdrop.setAttribute('aria-hidden', 'true');
+}
+
+function updateAsmDurationPreview() {
+  const preview = document.getElementById('asmDurationCorrectPreview');
+  if (!preview || !pendingAsmDurationCorrect) return;
+  const parts = asmReadDurationInputs();
+  if (!parts) {
+    preview.textContent = 'Preview: enter hours and minutes (minutes 0–59).';
+    return;
+  }
+  const active =
+    !pendingAsmDurationCorrect.finishedAt &&
+    String(pendingAsmDurationCorrect.status || '').toLowerCase() !== 'removed_from_assembly';
+  preview.textContent = active
+    ? `Preview: ${fmtMsXhYm(parts.ms)} after save (active — duration will continue increasing)`
+    : `Preview: ${fmtMsXhYm(parts.ms)} after save (finish time preserved; duration stays fixed)`;
+}
+
+function openAsmDurationCorrectModal(btn) {
+  const backdrop = document.getElementById('asmDurationCorrectBackdrop');
+  if (!backdrop || !btn) return;
+  pendingAsmDurationCorrect = {
+    tankId: Number(btn.getAttribute('data-tank-id')),
+    tankNumber: btn.getAttribute('data-tank-number') || '',
+    startedAt: btn.getAttribute('data-started-at') || '',
+    finishedAt: btn.getAttribute('data-finished-at') || '',
+    removedAt: btn.getAttribute('data-removed-at') || '',
+    status: btn.getAttribute('data-status') || '',
+    durationDisplay: btn.getAttribute('data-duration-display') || '',
+    fabCompletedAt: btn.getAttribute('data-fab-completed-at') || '',
+  };
+  const tankEl = document.getElementById('asmDurationCorrectTank');
+  const startEl = document.getElementById('asmDurationCorrectCurrentStart');
+  const finishEl = document.getElementById('asmDurationCorrectCurrentFinish');
+  const durEl = document.getElementById('asmDurationCorrectCurrentDuration');
+  const hoursEl = document.getElementById('asmDurationCorrectHours');
+  const minutesEl = document.getElementById('asmDurationCorrectMinutes');
+  const reasonEl = document.getElementById('asmDurationCorrectReason');
+  const hintEl = document.getElementById('asmDurationCorrectHint');
+  if (tankEl) tankEl.textContent = pendingAsmDurationCorrect.tankNumber || '—';
+  if (startEl) startEl.textContent = fmtIso(pendingAsmDurationCorrect.startedAt);
+  if (finishEl) {
+    finishEl.textContent = pendingAsmDurationCorrect.finishedAt
+      ? fmtIso(pendingAsmDurationCorrect.finishedAt)
+      : String(pendingAsmDurationCorrect.status || '').toLowerCase() === 'removed_from_assembly'
+        ? pendingAsmDurationCorrect.removedAt
+          ? fmtIso(pendingAsmDurationCorrect.removedAt)
+          : 'Removed'
+        : 'In progress';
+  }
+  if (durEl) durEl.textContent = pendingAsmDurationCorrect.durationDisplay || '—';
+  const cur = asmParseDurationDisplay(pendingAsmDurationCorrect.durationDisplay);
+  if (hoursEl) hoursEl.value = String(cur.hours);
+  if (minutesEl) minutesEl.value = String(cur.minutes);
+  if (reasonEl) reasonEl.value = '';
+  if (hintEl) hintEl.textContent = '';
+  updateAsmDurationPreview();
+  backdrop.classList.add('show');
+  backdrop.setAttribute('aria-hidden', 'false');
+}
+
+async function saveAsmDurationCorrection() {
+  if (!pendingAsmDurationCorrect || !Number.isInteger(pendingAsmDurationCorrect.tankId)) return;
+  const reasonEl = document.getElementById('asmDurationCorrectReason');
+  const hintEl = document.getElementById('asmDurationCorrectHint');
+  const saveBtn = document.getElementById('btnSaveAsmDurationCorrect');
+  const parts = asmReadDurationInputs();
+  const reason = String((reasonEl && reasonEl.value) || '').trim();
+  if (!parts) {
+    if (hintEl) hintEl.textContent = 'Enter valid hours and minutes (minutes 0–59, duration > 0).';
+    return;
+  }
+  if (!reason) {
+    if (hintEl) hintEl.textContent = 'Reason for correction is required.';
+    return;
+  }
+  const tankNo = pendingAsmDurationCorrect.tankNumber || pendingAsmDurationCorrect.tankId;
+  const ok = window.confirm(
+    `You are about to correct the Assembly Duration for Tank ${tankNo}. This will not change employee labor hours or production history.`
+  );
+  if (!ok) return;
+  if (saveBtn) saveBtn.disabled = true;
+  if (hintEl) hintEl.textContent = 'Saving…';
+  try {
+    const { res, data } = await apiJson(
+      `/api/manager/tanks/${pendingAsmDurationCorrect.tankId}/assembly-duration-correction`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          duration_hours: parts.hours,
+          duration_minutes: parts.minutes,
+          reason,
+        }),
+      }
+    );
+    if (!res.ok || !data || data.ok === false) {
+      if (hintEl) {
+        const rawMsg = data && data.message ? String(data.message) : '';
+        if (/cannot\s+post/i.test(rawMsg) || (data && data.error === 'non_json_response')) {
+          hintEl.textContent =
+            'Save API is not available on this server (route missing). Restart the local Node server with the latest server.js, or deploy the updated code. Labor hours were not changed.';
+        } else {
+          hintEl.textContent = apiErrorMessage(data, `Could not save correction (${res.status || 0}).`);
+        }
+      }
+      return;
+    }
+    closeAsmDurationCorrectModal();
+    if (currentTankReportId) void openTankReport(currentTankReportId);
+  } catch (_err) {
+    if (hintEl) hintEl.textContent = 'Could not reach the server.';
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+function closeAsmDurationHistoryModal() {
+  const backdrop = document.getElementById('asmDurationHistoryBackdrop');
+  if (!backdrop) return;
+  backdrop.classList.remove('show');
+  backdrop.setAttribute('aria-hidden', 'true');
+}
+
+async function openAsmDurationHistoryModal(btn) {
+  const backdrop = document.getElementById('asmDurationHistoryBackdrop');
+  const body = document.getElementById('asmDurationHistoryBody');
+  const title = document.getElementById('asmDurationHistoryTitle');
+  if (!backdrop || !body) return;
+  const tankId = Number(btn.getAttribute('data-tank-id'));
+  const tankNumber = btn.getAttribute('data-tank-number') || String(tankId);
+  if (title) title.textContent = `Assembly Duration Correction History · ${tankNumber}`;
+  body.innerHTML = '<p class="muted">Loading…</p>';
+  backdrop.classList.add('show');
+  backdrop.setAttribute('aria-hidden', 'false');
+  const { res, data } = await apiJson(`/api/manager/tanks/${tankId}/assembly-duration-corrections`);
+  if (!res.ok || !data || data.ok === false) {
+    body.innerHTML = `<p class="muted">${escapeHtml((data && data.message) || 'Could not load history.')}</p>`;
+    return;
+  }
+  const rows = data.corrections || [];
+  if (!rows.length) {
+    body.innerHTML = '<p class="muted">No Assembly Duration corrections recorded for this tank.</p>';
+    return;
+  }
+  body.innerHTML = `<div class="table-wrap"><table class="data-table">
+    <thead>
+      <tr>
+        <th>When</th>
+        <th>Manager</th>
+        <th>Previous Start</th>
+        <th>Corrected Start</th>
+        <th>Previous Duration</th>
+        <th>Corrected Duration</th>
+        <th>Reason</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rows
+        .map(
+          (r) => `<tr>
+        <td>${escapeHtml(fmtIso(r.corrected_at))}</td>
+        <td>${escapeHtml(r.corrected_by_name || '—')}</td>
+        <td>${escapeHtml(fmtIso(r.previous_started_at))}</td>
+        <td>${escapeHtml(fmtIso(r.corrected_started_at))}</td>
+        <td>${escapeHtml(r.previous_duration_display || fmtMsXhYm(r.previous_duration_ms))}</td>
+        <td>${escapeHtml(r.corrected_duration_display || fmtMsXhYm(r.corrected_duration_ms))}</td>
+        <td>${escapeHtml(r.reason || '')}</td>
+      </tr>`
+        )
+        .join('')}
+    </tbody>
+  </table></div>`;
+}
+
+(function wireAsmDurationCorrectionUi() {
+  const hoursEl = document.getElementById('asmDurationCorrectHours');
+  const minutesEl = document.getElementById('asmDurationCorrectMinutes');
+  if (hoursEl) hoursEl.addEventListener('input', updateAsmDurationPreview);
+  if (minutesEl) minutesEl.addEventListener('input', updateAsmDurationPreview);
+  const saveBtn = document.getElementById('btnSaveAsmDurationCorrect');
+  if (saveBtn) saveBtn.addEventListener('click', () => void saveAsmDurationCorrection());
+  const cancelBtn = document.getElementById('btnCancelAsmDurationCorrect');
+  if (cancelBtn) cancelBtn.addEventListener('click', closeAsmDurationCorrectModal);
+  const closeBtn = document.getElementById('btnCloseAsmDurationCorrect');
+  if (closeBtn) closeBtn.addEventListener('click', closeAsmDurationCorrectModal);
+  const closeHist = document.getElementById('btnCloseAsmDurationHistory');
+  if (closeHist) closeHist.addEventListener('click', closeAsmDurationHistoryModal);
+  const correctBackdrop = document.getElementById('asmDurationCorrectBackdrop');
+  if (correctBackdrop) {
+    correctBackdrop.addEventListener('click', (ev) => {
+      if (ev.target === correctBackdrop) closeAsmDurationCorrectModal();
+    });
+  }
+  const histBackdrop = document.getElementById('asmDurationHistoryBackdrop');
+  if (histBackdrop) {
+    histBackdrop.addEventListener('click', (ev) => {
+      if (ev.target === histBackdrop) closeAsmDurationHistoryModal();
+    });
+  }
+})();
 
 function expandPieceHistoryForPrint() {
   if (!tankReportBody) return;
