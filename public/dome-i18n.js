@@ -168,6 +168,10 @@
     'fdi.finishText': 'Finish installing Dome {dome} on Tank {tank}? The dome will be marked Installed.',
     'fdi.cancelTitle': 'Cancel Install',
     'fdi.cancelText': 'Cancel the Dome Install of Dome {dome}? The dome goes back to available inventory.',
+    'fdi.nextTitle': 'Dome Install Completed',
+    'fdi.nextText': 'What would you like to do next?',
+    'fdi.nextChangePhase': 'Change Phase',
+    'fdi.nextFinish': 'Finish',
     'fdi.banner': 'Dome Install — Dome {dome} · Tank {tank}',
     'fdi.bannerEnded': 'Dome Install paused by End Shift — Dome {dome} · Tank {tank}. Scan Team, then Resume.',
     'fdi.readyMode': 'Ready for Dome Install',
@@ -299,7 +303,11 @@
     'dome.ok.employee_out': '{name} marked out for today.',
     'dome.ok.dome_install_started': 'Dome Install started — Dome {dome} on Tank {tank}.',
     'dome.ok.dome_install_finished': 'Dome {dome} installed on Tank {tank}. Tank status: Dome Installed.',
+    'dome.ok.dome_install_finished_fab':
+      'Dome {dome} installed on Tank {tank} Piece {piece}. Ready for next FAB phase — tank stays selected.',
     'dome.ok.dome_install_cancelled': 'Dome Install cancelled. Dome {dome} is back in available inventory.',
+    'dome.ok.dome_install_cancelled_fab':
+      'Dome Install cancelled. Tank {tank} Piece {piece} stays selected — choose the next FAB phase when ready.',
     'dome.ok.dome_install_resumed': 'Dome Install resumed on Tank {list}.',
     'dome.ok.manual_added': 'Dome {dome} added to inventory.',
     'dome.ok.dome_updated': 'Dome {dome} updated.',
@@ -537,6 +545,10 @@
     'fdi.finishText': '¿Terminar la instalación del Domo {dome} en el Tanque {tank}? El domo quedará como Instalado.',
     'fdi.cancelTitle': 'Cancelar Instalación',
     'fdi.cancelText': '¿Cancelar la instalación del Domo {dome}? El domo regresa al inventario disponible.',
+    'fdi.nextTitle': 'Instalación de Domo Completada',
+    'fdi.nextText': '¿Qué desea hacer a continuación?',
+    'fdi.nextChangePhase': 'Cambiar Fase',
+    'fdi.nextFinish': 'Terminar',
     'fdi.banner': 'Instalación de Domo — Domo {dome} · Tanque {tank}',
     'fdi.bannerEnded':
       'Instalación de Domo pausada por Fin de Turno — Domo {dome} · Tanque {tank}. Escanee el Equipo y luego Reanudar.',
@@ -671,7 +683,11 @@
     'dome.ok.employee_out': '{name} marcado como fuera por hoy.',
     'dome.ok.dome_install_started': 'Instalación iniciada — Domo {dome} en el Tanque {tank}.',
     'dome.ok.dome_install_finished': 'Domo {dome} instalado en el Tanque {tank}. Estado del tanque: Domo Instalado.',
+    'dome.ok.dome_install_finished_fab':
+      'Domo {dome} instalado en el Tanque {tank} Pieza {piece}. Listo para la siguiente fase FAB — el tanque permanece seleccionado.',
     'dome.ok.dome_install_cancelled': 'Instalación cancelada. El Domo {dome} regresó al inventario disponible.',
+    'dome.ok.dome_install_cancelled_fab':
+      'Instalación de Domo cancelada. Tanque {tank} Pieza {piece} permanece seleccionado — elija la siguiente fase FAB.',
     'dome.ok.dome_install_resumed': 'Instalación de Domo reanudada en el Tanque {list}.',
     'dome.ok.manual_added': 'Domo {dome} agregado al inventario.',
     'dome.ok.dome_updated': 'Domo {dome} actualizado.',
@@ -860,7 +876,13 @@
     else if (b.action && Array.isArray(b.dome_numbers) && !b.dome_numbers.length && has(`dome.ok.${b.action}_none`)) {
       key = `dome.ok.${b.action}_none`;
     } else if (b.action === 'employee_moved' && !b.from_team) key = 'dome.ok.employee_joined';
-    else if (b.action) key = `dome.ok.${b.action}`;
+    else if (
+      (b.action === 'dome_install_finished' || b.action === 'dome_install_cancelled') &&
+      (b.keep_kiosk_tank === true || b.fab_dome_install === true) &&
+      has(`dome.ok.${b.action}_fab`)
+    ) {
+      key = `dome.ok.${b.action}_fab`;
+    } else if (b.action) key = `dome.ok.${b.action}`;
     if (key && has(key) && hasAllVars(EN[key], vars)) return tr(key, vars);
     if (b.message) return String(b.message);
     if (b.ok === false) return tr('dome.err.server_error');

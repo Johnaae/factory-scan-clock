@@ -6338,17 +6338,21 @@ app.get('/api/kiosk/winding/config', async (req, res) => {
     for (const row of openRows) {
       open_sessions.push(await phase1.mapSession(row));
     }
-    const phaseTimeSummary =
-      session && session.tank_id ? await phase1.fetchTankPhaseTimeSummary(Number(session.tank_id)) : [];
     let piecesTankId = session && session.tank_id ? Number(session.tank_id) : activeTankId;
+    const phaseTimeSummary = piecesTankId
+      ? await phase1.fetchTankPhaseTimeSummary(Number(piecesTankId))
+      : [];
     let pieces = piecesTankId ? await phase1.getTankPieces(piecesTankId) : [];
     let piece_count = 0;
     let active_tank_number = null;
+    let active_piece_number = null;
+    let retained_fab_idle = false;
     let active_tank_dome_install = false;
     let active_tank_dome_install_available = false;
     if (piecesTankId) {
       const tankMeta = await pool.query(
-        `SELECT tank_number, piece_count, status, deleted_at, fab_completed_at FROM tanks WHERE id = $1`,
+        `SELECT tank_number, piece_count, status, deleted_at, fab_completed_at, current_piece_number
+         FROM tanks WHERE id = $1`,
         [piecesTankId]
       );
       if (tankMeta.rows[0]) {
@@ -6371,6 +6375,30 @@ app.get('/api/kiosk/winding/config', async (req, res) => {
                 .map((i) => Number(i.piece_number))
             );
             active_tank_dome_install_available = installedPieces.size < piece_count;
+          }
+          // FAB retained focus: machine still points at this tank but no open session (post Dome Install).
+          const statusKey = String(meta.status || '')
+            .trim()
+            .toLowerCase()
+            .replace(/[\s-]+/g, '_');
+          const fabStillOpen =
+            !meta.fab_completed_at &&
+            statusKey !== 'archived' &&
+            statusKey !== 'completed' &&
+            statusKey !== 'ready_for_assembly' &&
+            !phase3.isDomeTankStatus(meta.status);
+          const noOpenOnActiveTank = !openRows.some((r) => Number(r.tank_id) === Number(piecesTankId));
+          if (
+            activeTankId != null &&
+            Number(piecesTankId) === Number(activeTankId) &&
+            fabStillOpen &&
+            noOpenOnActiveTank
+          ) {
+            retained_fab_idle = true;
+            const curPiece = Number(meta.current_piece_number);
+            if (Number.isInteger(curPiece) && curPiece >= 1 && curPiece <= 8) {
+              active_piece_number = curPiece;
+            }
           }
         }
         active_tank_number = tankMeta.rows[0].tank_number;
@@ -6431,6 +6459,8 @@ app.get('/api/kiosk/winding/config', async (req, res) => {
       piece_count,
       active_tank_id: activeTankId,
       active_tank_number,
+      active_piece_number,
+      retained_fab_idle,
       active_tank_dome_install,
       active_tank_dome_install_available,
       phase_time_summary: phaseTimeSummary,

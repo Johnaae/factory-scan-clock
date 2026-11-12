@@ -188,7 +188,7 @@ function isTextEntryModalOpen() {
     els.downtimeModal && !els.downtimeModal.hidden && els.downtimeModal.classList.contains('show');
   const resolveOpen =
     els.resolveQaQcModal && !els.resolveQaQcModal.hidden && els.resolveQaQcModal.classList.contains('show');
-  const domeOpen = ['domePickModal', 'domeConfirmModal'].some((id) => {
+  const domeOpen = ['domePickModal', 'domeConfirmModal', 'domeFinishNextModal'].some((id) => {
     const el = document.getElementById(id);
     return el && !el.hidden && el.classList.contains('show');
   });
@@ -676,11 +676,15 @@ function openChangePhaseModal() {
     (currentSession && (currentSession.phase_name || currentSession.activity_name)) || null;
   const currentCode =
     (currentSession && (currentSession.activity_code || currentSession.phase_code)) || null;
+  const idleWaiting =
+    !currentPhase && pendingTank && piece != null && !domeInstallMode
+      ? 'Idle — Waiting for Next Phase'
+      : null;
 
   changePhaseContext = {
     tank: String(tank).toUpperCase(),
     piece: piece != null ? Number(piece) : null,
-    currentPhase: currentPhase || 'Not started',
+    currentPhase: currentPhase || idleWaiting || 'Not started',
     currentCode,
     hasCurrentPhase: Boolean(currentPhase),
     domeInstallMode: Boolean(domeInstallMode),
@@ -1305,30 +1309,151 @@ function selectedContextKey() {
         Number(s.piece_number || 1) === Number(pendingPiece)
     );
     if (match) return `${Number(match.tank_id)}:${Number(match.piece_number) || 1}`;
+    // Retained FAB focus after Dome Install finish (no open session yet).
+    const retainedId =
+      config && config.active_tank_id != null ? Number(config.active_tank_id) : null;
+    const activeNorm = config && config.active_tank_number
+      ? String(config.active_tank_number).toUpperCase()
+      : '';
+    if (
+      retainedId &&
+      activeNorm &&
+      String(pendingTank).toUpperCase() === activeNorm
+    ) {
+      return `${retainedId}:${Number(pendingPiece)}`;
+    }
   }
   return null;
 }
 
+const RETAINED_FAB_CONTEXT_KEY = 'fsc_fab_retained_context';
+
+function saveRetainedFabContext(tankNumber, pieceNumber) {
+  if (!tankNumber || pieceNumber == null) return;
+  try {
+    const slug =
+      (config && config.machine && (config.machine.slug || config.machine.kiosk_slug)) ||
+      localStorage.getItem(KIOSK_SLUG_KEY) ||
+      '';
+    sessionStorage.setItem(
+      RETAINED_FAB_CONTEXT_KEY,
+      JSON.stringify({
+        slug: String(slug),
+        tank: String(tankNumber).toUpperCase(),
+        piece: Number(pieceNumber),
+      })
+    );
+  } catch (_err) {
+    /* ignore */
+  }
+}
+
+function clearRetainedFabContext() {
+  try {
+    sessionStorage.removeItem(RETAINED_FAB_CONTEXT_KEY);
+  } catch (_err) {
+    /* ignore */
+  }
+}
+
+function readRetainedFabContext() {
+  try {
+    const raw = sessionStorage.getItem(RETAINED_FAB_CONTEXT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !parsed.tank || parsed.piece == null) return null;
+    const slug =
+      (config && config.machine && (config.machine.slug || config.machine.kiosk_slug)) ||
+      localStorage.getItem(KIOSK_SLUG_KEY) ||
+      '';
+    if (parsed.slug && slug && String(parsed.slug) !== String(slug)) return null;
+    return { tank: String(parsed.tank).toUpperCase(), piece: Number(parsed.piece) };
+  } catch (_err) {
+    return null;
+  }
+}
+
+/**
+ * Display-only card for machines.active_tank_id when that tank/piece has no open session
+ * (e.g. after Finish Dome Install). Does not invent a machine_session.
+ */
+function retainedActiveTankCard(seenKeys) {
+  const tankId = config && config.active_tank_id != null ? Number(config.active_tank_id) : null;
+  const tankNumber = pendingTank || (config && config.active_tank_number) || null;
+  if (!Number.isInteger(tankId) || tankId <= 0 || !tankNumber) return null;
+  if (openSessions.some((s) => Number(s.tank_id) === tankId)) {
+    // Another piece on this tank is already shown via open sessions — only add
+    // a retained card when the focused piece itself has no open session.
+    if (pendingPiece == null) return null;
+    if (
+      openSessions.some(
+        (s) =>
+          Number(s.tank_id) === tankId && Number(s.piece_number || 1) === Number(pendingPiece)
+      )
+    ) {
+      return null;
+    }
+  }
+  let pieceNum = pendingPiece != null ? Number(pendingPiece) : null;
+  if (pieceNum == null && config && config.active_piece_number != null) {
+    pieceNum = Number(config.active_piece_number);
+  }
+  if (pieceNum == null || !Number.isInteger(pieceNum) || pieceNum < 1) return null;
+  const key = `${tankId}:${pieceNum}`;
+  if (seenKeys && seenKeys.has(key)) return null;
+  return {
+    kind: 'retained',
+    tankId,
+    pieceNum,
+    tankNumber: String(tankNumber),
+    sessionId: null,
+    statusClass: 'idle',
+    // Same card shape as running sessions: Tank · Piece · status/phase slot.
+    label: `Tank ${tankNumber} · Piece ${pieceNum} · Idle`,
+  };
+}
+
 function renderOpenTanks() {
   if (!els.openTanksPanel) return;
-  if (!openSessions.length) {
+  const seen = new Set();
+  const cards = [];
+  for (const s of openSessions) {
+    const tankId = Number(s.tank_id);
+    const pieceNum = Number(s.piece_number) || 1;
+    const key = `${tankId}:${pieceNum}`;
+    seen.add(key);
+    const tankLevel = String(s.activity_code || s.phase_code || '').toUpperCase() === 'DOME_INSTALL';
+    cards.push({
+      kind: 'session',
+      tankId,
+      pieceNum,
+      tankNumber: s.tank_number,
+      sessionId: s.id != null ? Number(s.id) : null,
+      statusClass: statusClassForSession(s),
+      label: `Tank ${String(s.tank_number || '')}${tankLevel ? '' : ` · Piece ${pieceNum}`} · ${String(s.phase_name || s.activity_name || '')}`,
+    });
+  }
+  const retained = retainedActiveTankCard(seen);
+  if (retained) {
+    seen.add(`${retained.tankId}:${retained.pieceNum}`);
+    cards.push(retained);
+  }
+  if (!cards.length) {
     els.openTanksPanel.hidden = true;
     els.openTanksPanel.innerHTML = '';
     return;
   }
   els.openTanksPanel.hidden = false;
   const selectedKey = selectedContextKey();
-  els.openTanksPanel.innerHTML = openSessions
-    .map((s) => {
-      const tankId = Number(s.tank_id);
-      const pieceNum = Number(s.piece_number) || 1;
-      const key = `${tankId}:${pieceNum}`;
+  els.openTanksPanel.innerHTML = cards
+    .map((c) => {
+      const key = `${c.tankId}:${c.pieceNum}`;
       const active = selectedKey && key === selectedKey ? ' is-active' : '';
-      const stCls = ` is-${statusClassForSession(s)}`;
-      const sessionId = s.id != null ? Number(s.id) : '';
-      const tankLevel = String(s.activity_code || s.phase_code || '').toUpperCase() === 'DOME_INSTALL';
-      return `<button type="button" class="btn-secondary wk-open-tank-btn${active}${stCls}" data-tank-id="${tankId}" data-piece-number="${pieceNum}" data-session-id="${sessionId}" aria-pressed="${active ? 'true' : 'false'}">
-        Tank ${String(s.tank_number || '')}${tankLevel ? '' : ` · Piece ${pieceNum}`} · ${String(s.phase_name || s.activity_name || '')}
+      const stCls = ` is-${c.statusClass || 'idle'}`;
+      const sessionId = c.sessionId != null ? c.sessionId : '';
+      const retainedAttr = c.kind === 'retained' ? ' data-retained="1"' : '';
+      return `<button type="button" class="btn-secondary wk-open-tank-btn${active}${stCls}" data-tank-id="${c.tankId}" data-piece-number="${c.pieceNum}" data-session-id="${sessionId}"${retainedAttr} aria-pressed="${active ? 'true' : 'false'}">
+        ${c.label}
       </button>`;
     })
     .join('');
@@ -1340,6 +1465,7 @@ function renderOpenTanks() {
         tankId: Number(btn.getAttribute('data-tank-id')),
         pieceNumber: Number(btn.getAttribute('data-piece-number')),
         sessionId: Number(btn.getAttribute('data-session-id')) || null,
+        retained: btn.getAttribute('data-retained') === '1',
       });
     });
   });
@@ -1349,7 +1475,7 @@ function renderOpenTanks() {
  * Selection-only context switch among already-open sessions on this winder.
  * Does not start/stop sessions, change phase, or alter labor — only focuses UI.
  */
-async function selectActiveContext({ tankId, pieceNumber, sessionId }) {
+async function selectActiveContext({ tankId, pieceNumber, sessionId, retained }) {
   const tid = Number(tankId);
   const pieceNum = Number(pieceNumber);
   if (!Number.isInteger(tid) || tid <= 0 || !Number.isInteger(pieceNum) || pieceNum < 1) {
@@ -1369,6 +1495,24 @@ async function selectActiveContext({ tankId, pieceNumber, sessionId }) {
     }) || null;
 
   if (!localMatch) {
+    // Retained after Dome Install finish: focus only — no open session / no labor change.
+    const isRetained =
+      retained === true ||
+      (config &&
+        Number(config.active_tank_id) === tid &&
+        (!openSessions.length ||
+          !openSessions.some(
+            (s) => Number(s.tank_id) === tid && Number(s.piece_number || 1) === pieceNum
+          )));
+    if (isRetained) {
+      if (config && config.active_tank_number) pendingTank = config.active_tank_number;
+      pendingPiece = pieceNum;
+      if (pendingTank) saveRetainedFabContext(pendingTank, pendingPiece);
+      warn(`Tank ${pendingTank || tid} · Piece ${pendingPiece}: ready for next phase.`);
+      renderUi();
+      focusScanInput();
+      return;
+    }
     warn('That tank/piece is not an active context on this winder.');
     focusScanInput();
     return;
@@ -1564,8 +1708,19 @@ function renderUi() {
   els.valTeam.textContent = assignment ? assignment.team_name : '—';
   els.valTank.textContent = pendingTank || '—';
   els.valPhase.textContent = '—';
-  els.valStatus.textContent = configuringNewTank && openSessions.length ? 'Adding tank' : 'Idle';
+  const retainedIdle =
+    Boolean(pendingTank) &&
+    pendingPiece != null &&
+    !configuringNewTank &&
+    !(displaySession && !configuringNewTank);
+  els.valStatus.textContent =
+    configuringNewTank && openSessions.length
+      ? 'Adding tank'
+      : retainedIdle
+        ? 'Idle — Waiting for Next Phase'
+        : 'Idle';
   els.valStatus.className = 'wk-value wk-value--idle';
+  if (retainedIdle) els.valPhase.textContent = 'Idle';
 
   if (!assignment) {
     els.workflowTitle.textContent = 'Scan Team barcode';
@@ -1618,6 +1773,8 @@ function renderUi() {
     return;
   }
 
+  if (els.valPiece) els.valPiece.textContent = `Piece ${pendingPiece}`;
+
   if (resumablePhase) {
     els.workflowTitle.textContent = tankReworkRequired
       ? 'Rework Required — Scan Phase or RESUME'
@@ -1626,13 +1783,14 @@ function renderUi() {
   } else {
     els.workflowTitle.textContent = tankReworkRequired
       ? 'Rework Required — Select Correction / Phase'
-      : 'Scan or select Phase';
+      : 'Idle — Waiting for Next Phase';
     els.workflowSub.textContent = configuringNewTank
       ? `Tank ${pendingTank} · Piece ${pendingPiece}: scan a Phase to add this tank (other active tanks stay running).`
       : tankReworkRequired
         ? `Tank ${pendingTank} · Piece ${pendingPiece}: select Correction or phase, then Tank Complete when rework is done.`
-        : `Tank ${pendingTank} · Piece ${pendingPiece}: scan a Phase to begin production (timer starts on first scan).`;
+        : `Tank ${pendingTank} · Piece ${pendingPiece}: tap Change Phase to continue FAB work (timer starts when the next phase starts).`;
   }
+  // Keep the original wk-grid Tank Card visible; phase choices stay on Change Phase / phase panel.
   els.phasePanel.hidden = false;
   renderPhases();
   renderPhaseSummary();
@@ -1726,7 +1884,24 @@ async function loadConfig() {
     );
   }
   session = focusedSession();
+  const hadPendingTank = Boolean(pendingTank);
   if (!pendingTank && data.active_tank_number) pendingTank = data.active_tank_number;
+  // Restore piece after Dome Install finish / refresh. Never override an explicit tank scan's
+  // "select piece" step (hadPendingTank already true with pendingPiece cleared).
+  if (pendingTank && pendingPiece == null) {
+    const retained = readRetainedFabContext();
+    if (retained && retained.tank === String(pendingTank).toUpperCase()) {
+      pendingPiece = retained.piece;
+    } else if (
+      !hadPendingTank &&
+      data.retained_fab_idle === true &&
+      data.active_piece_number != null &&
+      data.active_tank_number &&
+      String(pendingTank).toUpperCase() === String(data.active_tank_number).toUpperCase()
+    ) {
+      pendingPiece = Number(data.active_piece_number);
+    }
+  }
   if (data.machine && data.machine.slug) {
     try {
       localStorage.setItem(KIOSK_SLUG_KEY, data.machine.slug);
@@ -1836,6 +2011,7 @@ async function consumeScanResult(data) {
     closePieceSelectModal();
     domeInstallMode = false;
     domeInstallAvailable = false;
+    clearRetainedFabContext();
     pendingTank = null;
     pendingPiece = null;
     resumablePhase = null;
@@ -1904,6 +2080,7 @@ async function consumeScanResult(data) {
     assignment = null;
     phaseTimeSummary = [];
     openSessions = [];
+    clearRetainedFabContext();
     pendingTank = null;
     pendingPiece = null;
     resumablePhase = null;
@@ -1984,6 +2161,9 @@ async function consumeScanResult(data) {
   if (data.action === 'tank_selected') {
     pendingTank = data.pending ? data.pending.tank : pendingTank;
     pendingPiece = data.pending && data.pending.piece != null ? Number(data.pending.piece) : null;
+    // Fresh tank scan requires explicit piece selection — drop prior Dome Install retain hint.
+    if (pendingPiece == null) clearRetainedFabContext();
+    else saveRetainedFabContext(pendingTank, pendingPiece);
     resumablePhase = data.resumable_phase || null;
     domeInstallMode = data.dome_install_mode === true;
     domeInstallAvailable =
@@ -2051,6 +2231,7 @@ async function consumeScanResult(data) {
     session = null;
     pendingConfirmer = null;
     phaseTimeSummary = [];
+    clearRetainedFabContext();
     pendingTank = null;
     pendingPiece = null;
     resumablePhase = null;
@@ -2097,6 +2278,12 @@ const domeEls = {
   confirmText: document.getElementById('domeConfirmText'),
   confirmCancel: document.getElementById('btnDomeConfirmCancel'),
   confirmOk: document.getElementById('btnDomeConfirmOk'),
+  finishNextModal: document.getElementById('domeFinishNextModal'),
+  finishNextTitle: document.getElementById('domeFinishNextTitle'),
+  finishNextText: document.getElementById('domeFinishNextText'),
+  finishNextContext: document.getElementById('domeFinishNextContext'),
+  finishNextChangePhase: document.getElementById('btnDomeFinishChangePhase'),
+  finishNextIdle: document.getElementById('btnDomeFinishIdle'),
 };
 
 function domeDescribe(d) {
@@ -2344,6 +2531,72 @@ function settleDomeConfirm(value) {
   if (resolve) resolve(value);
 }
 
+function closeDomeFinishNextModal() {
+  hideDomeModal(domeEls.finishNextModal);
+}
+
+function openDomeFinishNextModal(tankNumber, pieceNumber) {
+  if (!domeEls.finishNextModal) return;
+  if (domeEls.finishNextTitle) {
+    domeEls.finishNextTitle.textContent = domeTr('fdi.nextTitle') || 'Dome Install Completed';
+  }
+  if (domeEls.finishNextText) {
+    domeEls.finishNextText.textContent = domeTr('fdi.nextText') || 'What would you like to do next?';
+  }
+  if (domeEls.finishNextContext) {
+    const pieceLabel = pieceNumber != null ? `Piece ${pieceNumber}` : '—';
+    domeEls.finishNextContext.textContent = `Tank ${tankNumber || '—'} · ${pieceLabel}`;
+  }
+  if (domeEls.finishNextChangePhase) {
+    domeEls.finishNextChangePhase.textContent = domeTr('fdi.nextChangePhase') || 'Change Phase';
+    domeEls.finishNextChangePhase.disabled = false;
+  }
+  if (domeEls.finishNextIdle) {
+    domeEls.finishNextIdle.textContent = domeTr('fdi.nextFinish') || 'Finish';
+    domeEls.finishNextIdle.disabled = false;
+  }
+  showDomeModal(domeEls.finishNextModal);
+}
+
+function applyFabKeepAfterDomeInstall(data, inst) {
+  pendingTank = data.tank_number || inst.tank_number || pendingTank;
+  if (data.piece_number != null) pendingPiece = Number(data.piece_number);
+  else if (inst.piece_number != null) pendingPiece = Number(inst.piece_number);
+  resumablePhase = null;
+  domeInstallAvailable = false;
+  if (data.pending && data.pending.tank) pendingTank = data.pending.tank;
+  if (data.pending && data.pending.piece != null) pendingPiece = Number(data.pending.piece);
+  if (Array.isArray(data.open_sessions)) openSessions = data.open_sessions;
+  if (Array.isArray(data.tank_open_sessions)) tankOpenSessions = data.tank_open_sessions;
+  if (pendingTank && pendingPiece != null) saveRetainedFabContext(pendingTank, pendingPiece);
+}
+
+function restoreFabKeepAfterLoadConfig(data, inst) {
+  if (!data || !(data.keep_kiosk_tank === true || data.fab_dome_install === true)) return;
+  if (!pendingTank && (data.tank_number || inst.tank_number)) {
+    pendingTank = data.tank_number || inst.tank_number;
+  }
+  if (pendingPiece == null && (data.piece_number != null || inst.piece_number != null)) {
+    pendingPiece = Number(data.piece_number != null ? data.piece_number : inst.piece_number);
+  }
+  if (pendingTank && pendingPiece != null) saveRetainedFabContext(pendingTank, pendingPiece);
+  renderUi();
+}
+
+function onDomeFinishNextChangePhase() {
+  if (domeActionBusy) return;
+  closeDomeFinishNextModal();
+  // Existing Change Phase modal + start logic; tank/piece already retained.
+  openChangePhaseModal();
+}
+
+function onDomeFinishNextIdle() {
+  if (domeActionBusy) return;
+  closeDomeFinishNextModal();
+  renderUi();
+  focusScanInput();
+}
+
 async function domeInstallAction(kind, inst) {
   if (domeActionBusy) return;
   const vars = { dome: inst.dome_number, tank: inst.tank_number, piece: inst.piece_number };
@@ -2369,19 +2622,14 @@ async function domeInstallAction(kind, inst) {
       domeInstallMode = false;
       domeInstallInProgress = null;
       if (keepKiosk) {
-        // FAB path: stay on the same tank/piece — Change Phase can start the next phase.
-        pendingTank = data.tank_number || inst.tank_number || pendingTank;
-        if (data.piece_number != null) pendingPiece = Number(data.piece_number);
-        else if (inst.piece_number != null) pendingPiece = Number(inst.piece_number);
-        resumablePhase = null;
-        domeInstallAvailable = false;
-        if (data.pending && data.pending.tank) pendingTank = data.pending.tank;
-        if (data.pending && data.pending.piece != null) pendingPiece = Number(data.pending.piece);
-        if (Array.isArray(data.open_sessions)) openSessions = data.open_sessions;
-        if (Array.isArray(data.tank_open_sessions)) tankOpenSessions = data.tank_open_sessions;
-        warn(DOME_I18N ? DOME_I18N.msg(data, vars) : data.message);
+        applyFabKeepAfterDomeInstall(data, inst);
+        // Success toast only for cancel; finish uses the next-step modal instead.
+        if (kind !== 'finish') {
+          warn(DOME_I18N ? DOME_I18N.msg(data, vars) : data.message);
+        }
       } else {
         // Legacy post-QA Ready-for-Dome: clear focus after install completes.
+        clearRetainedFabContext();
         const tankNorm = String(inst.tank_number || '').toUpperCase();
         if (String(pendingTank || '').toUpperCase() === tankNorm) {
           pendingTank = null;
@@ -2393,15 +2641,15 @@ async function domeInstallAction(kind, inst) {
       }
     }
     await loadConfig();
-    // loadConfig may overwrite pending from active_tank_number — restore FAB context if needed.
-    if (data && (data.keep_kiosk_tank === true || data.fab_dome_install === true)) {
-      if (!pendingTank && (data.tank_number || inst.tank_number)) {
-        pendingTank = data.tank_number || inst.tank_number;
-      }
-      if (pendingPiece == null && (data.piece_number != null || inst.piece_number != null)) {
-        pendingPiece = Number(data.piece_number != null ? data.piece_number : inst.piece_number);
-      }
-      renderUi();
+    restoreFabKeepAfterLoadConfig(data, inst);
+    // FAB Finish Install only: ask Change Phase vs leave Idle (after backend success).
+    if (
+      kind === 'finish' &&
+      data &&
+      (data.keep_kiosk_tank === true || data.fab_dome_install === true)
+    ) {
+      openDomeFinishNextModal(pendingTank || data.tank_number || inst.tank_number, pendingPiece);
+      return;
     }
     focusScanInput();
   } finally {
@@ -2419,6 +2667,20 @@ if (domeEls.pickCancel) {
 if (domeEls.pickStart) domeEls.pickStart.addEventListener('click', () => void startDomeInstall());
 if (domeEls.confirmCancel) domeEls.confirmCancel.addEventListener('click', () => settleDomeConfirm(false));
 if (domeEls.confirmOk) domeEls.confirmOk.addEventListener('click', () => settleDomeConfirm(true));
+if (domeEls.finishNextChangePhase) {
+  domeEls.finishNextChangePhase.addEventListener('mousedown', (e) => e.preventDefault());
+  domeEls.finishNextChangePhase.addEventListener('click', (e) => {
+    e.preventDefault();
+    onDomeFinishNextChangePhase();
+  });
+}
+if (domeEls.finishNextIdle) {
+  domeEls.finishNextIdle.addEventListener('mousedown', (e) => e.preventDefault());
+  domeEls.finishNextIdle.addEventListener('click', (e) => {
+    e.preventDefault();
+    onDomeFinishNextIdle();
+  });
+}
 if (domeEls.ctaBtn) {
   domeEls.ctaBtn.addEventListener('mousedown', (e) => e.preventDefault());
   domeEls.ctaBtn.addEventListener('click', (e) => {

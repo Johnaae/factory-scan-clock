@@ -71,6 +71,11 @@
         touch-action: manipulation;
         -webkit-tap-highlight-color: transparent;
       }
+      .wk-open-tank-btn.is-idle {
+        border-color: #94a3b8;
+        color: #334155;
+        background: #f8fafc;
+      }
       .wk-open-tank-btn.is-active {
         outline: 3px solid #2563eb;
         outline-offset: 1px;
@@ -458,8 +463,19 @@
         </div>
       </div>
     </div>
+    <div id="domeFinishNextModal" class="modal-note" role="dialog" aria-modal="true" aria-labelledby="domeFinishNextTitle" hidden>
+      <div class="modal-note-card">
+        <h3 id="domeFinishNextTitle">Dome Install Completed</h3>
+        <p id="domeFinishNextText" class="dome-pick-confirm">What would you like to do next?</p>
+        <p id="domeFinishNextContext" class="change-phase-confirm-text" style="margin:0"></p>
+        <div class="dome-modal-actions">
+          <button type="button" class="btn-primary" id="btnDomeFinishChangePhase">Change Phase</button>
+          <button type="button" class="btn-secondary" id="btnDomeFinishIdle">Finish</button>
+        </div>
+      </div>
+    </div>
     <script src="/i18n.js"></script>
-    <script src="/dome-i18n.js?v=13"></script>
-    <script src="/machine-kiosk.js?v=24"></script>
+    <script src="/dome-i18n.js?v=15"></script>
+    <script src="/machine-kiosk.js?v=26"></script>
   </body>
 </html>

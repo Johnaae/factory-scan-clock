@@ -2377,6 +2377,15 @@ function createPhase3Dome(pool, helpers = {}) {
         nextTankStatus = tankRows.length ? 'dome_installed' : null;
       } else if (curTank[0]) {
         nextTankStatus = normalizeTankStatusKey(curStatus) || curStatus;
+        // Keep WIP piece pointer so FAB kiosk refresh can restore Ready-for-Next-Phase context.
+        const pieceNum = Number(inst.piece_number);
+        if (Number.isInteger(pieceNum) && pieceNum >= 1 && pieceNum <= 8) {
+          await client.query(
+            `UPDATE tanks SET current_piece_number = $2, updated_at = $3::timestamptz
+             WHERE id = $1 AND deleted_at IS NULL`,
+            [inst.tank_id, pieceNum, ts]
+          );
+        }
       }
       await logEvent(
         client,
