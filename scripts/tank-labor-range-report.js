@@ -39,6 +39,9 @@ function createTankLaborRangeReport(pool, helpers = {}) {
       if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return null;
       return dt;
     });
+  const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+  const laborHourCorrection =
+    helpers.laborHourCorrection || createLaborHourCorrection(pool, { nowIso });
 
   function toMs(iso) {
     if (!iso) return null;
@@ -258,13 +261,58 @@ function createTankLaborRangeReport(pool, helpers = {}) {
             employee_code: mem.employee_code,
             employee_name: mem.employee_name,
             intervals: [],
+            correctedFlatMs: 0,
+            corrKeys: [],
           });
         }
-        byEmployee.get(key).intervals.push({ start: laborStart, end: laborEnd });
+        const entry = byEmployee.get(key);
+        entry.corrKeys.push({
+          source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
+          source_id: Number(row.id),
+          employee_id: key,
+          fullStart: Math.max(startMs, msJoin),
+          fullEnd: Math.min(endMs, msLeave, closeMs),
+          clippedStart: laborStart,
+          clippedEnd: laborEnd,
+        });
+        entry.intervals.push({
+          start: laborStart,
+          end: laborEnd,
+          session_id: Number(row.id),
+        });
       }
     }
 
-    const laborMs = [...byEmployee.values()].reduce((s, e) => s + mergeIntervalsMs(e.intervals), 0);
+    try {
+      const keys = [];
+      for (const e of byEmployee.values()) keys.push(...(e.corrKeys || []));
+      const corrMap = await laborHourCorrection.getLatestCorrectionsMap(keys);
+      for (const e of byEmployee.values()) {
+        const kept = [];
+        let flat = 0;
+        for (const meta of e.corrKeys || []) {
+          const corr = corrMap.get(
+            correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, meta.source_id, meta.employee_id)
+          );
+          const fullMs = Math.max(0, meta.fullEnd - meta.fullStart);
+          const clippedMs = Math.max(0, meta.clippedEnd - meta.clippedStart);
+          if (corr) {
+            flat += laborHourCorrection.effectiveClippedMs(fullMs, clippedMs, corr);
+          } else {
+            kept.push({ start: meta.clippedStart, end: meta.clippedEnd });
+          }
+        }
+        e.intervals = kept;
+        e.correctedFlatMs = flat;
+      }
+    } catch (_err) {
+      /* optional */
+    }
+
+    const laborMs = [...byEmployee.values()].reduce(
+      (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.correctedFlatMs) || 0),
+      0
+    );
     return { runningMs, laborMs };
   }
 
@@ -289,7 +337,7 @@ function createTankLaborRangeReport(pool, helpers = {}) {
     }
 
     const { rows } = await pool.query(
-      `SELECT s.stage, s.status, s.ended_at, p.employee_id, p.joined_at, p.left_at
+      `SELECT s.stage, s.status, s.ended_at, p.id AS participant_id, p.employee_id, p.joined_at, p.left_at
        FROM stage_labor_sessions s
        JOIN stage_labor_participants p ON p.session_id = s.id
        WHERE s.tank_id = $1
@@ -298,6 +346,21 @@ function createTankLaborRangeReport(pool, helpers = {}) {
        ORDER BY p.joined_at ASC, p.id ASC`,
       [Number(tankRow.id), bounds.startIso, bounds.endIso]
     );
+
+    let corrMap = new Map();
+    try {
+      corrMap = await laborHourCorrection.getLatestCorrectionsMap(
+        rows
+          .filter((r) => r.participant_id != null && r.employee_id != null)
+          .map((r) => ({
+            source_kind: SOURCE_KINDS.ASSEMBLY_PARTICIPANT,
+            source_id: Number(r.participant_id),
+            employee_id: Number(r.employee_id),
+          }))
+      );
+    } catch (_err) {
+      /* optional */
+    }
 
     const byEmployee = new Map();
     for (const row of rows) {
@@ -313,10 +376,27 @@ function createTankLaborRangeReport(pool, helpers = {}) {
       const laborEnd = Math.min(leaveMs, bounds.endMs, closeMs);
       if (laborEnd <= laborStart) continue;
       const key = Number(row.employee_id);
-      if (!byEmployee.has(key)) byEmployee.set(key, []);
-      byEmployee.get(key).push({ start: laborStart, end: laborEnd });
+      if (!byEmployee.has(key)) byEmployee.set(key, { intervals: [], flat: 0 });
+      const corr =
+        row.participant_id != null
+          ? corrMap.get(
+              correctionKey(SOURCE_KINDS.ASSEMBLY_PARTICIPANT, row.participant_id, row.employee_id)
+            )
+          : null;
+      if (corr) {
+        byEmployee.get(key).flat += laborHourCorrection.effectiveClippedMs(
+          leaveMs - joinMs,
+          laborEnd - laborStart,
+          corr
+        );
+      } else {
+        byEmployee.get(key).intervals.push({ start: laborStart, end: laborEnd });
+      }
     }
-    const laborMs = [...byEmployee.values()].reduce((s, ivs) => s + mergeIntervalsMs(ivs), 0);
+    const laborMs = [...byEmployee.values()].reduce(
+      (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.flat) || 0),
+      0
+    );
     return { runningMs, laborMs };
   }
 
@@ -359,7 +439,7 @@ function createTankLaborRangeReport(pool, helpers = {}) {
           domeRunningMs += overlapMs(start, end, bounds.startMs, bounds.endMs);
         }
         const { rows: parts } = await pool.query(
-          `SELECT p.employee_id, p.joined_at, p.left_at, s.status, s.ended_at
+          `SELECT p.id AS participant_id, p.employee_id, p.joined_at, p.left_at, s.status, s.ended_at
            FROM dome_labor_participants p
            JOIN dome_labor_sessions s ON s.id = p.session_id
            WHERE s.dome_id = ANY($1::bigint[])
@@ -367,6 +447,20 @@ function createTankLaborRangeReport(pool, helpers = {}) {
              AND COALESCE(p.left_at, s.ended_at, NOW()) >= $2::timestamptz`,
           [ids, bounds.startIso, bounds.endIso]
         );
+        let domeCorr = new Map();
+        try {
+          domeCorr = await laborHourCorrection.getLatestCorrectionsMap(
+            parts
+              .filter((p) => p.participant_id != null && p.employee_id != null)
+              .map((p) => ({
+                source_kind: SOURCE_KINDS.DOME_PARTICIPANT,
+                source_id: Number(p.participant_id),
+                employee_id: Number(p.employee_id),
+              }))
+          );
+        } catch (_err) {
+          /* optional */
+        }
         const byEmp = new Map();
         for (const p of parts) {
           const join = toMs(p.joined_at);
@@ -376,13 +470,30 @@ function createTankLaborRangeReport(pool, helpers = {}) {
             (p.status === 'active' ? closeMs : toMs(p.ended_at) || closeMs);
           if (leave == null || leave <= join) continue;
           const key = p.employee_id != null ? Number(p.employee_id) : `anon:${p.joined_at}`;
-          if (!byEmp.has(key)) byEmp.set(key, []);
-          byEmp.get(key).push({
-            start: Math.max(join, bounds.startMs),
-            end: Math.min(leave, bounds.endMs, closeMs),
-          });
+          if (!byEmp.has(key)) byEmp.set(key, { intervals: [], flat: 0 });
+          const clippedStart = Math.max(join, bounds.startMs);
+          const clippedEnd = Math.min(leave, bounds.endMs, closeMs);
+          if (clippedEnd <= clippedStart) continue;
+          const corr =
+            p.participant_id != null && p.employee_id != null
+              ? domeCorr.get(
+                  correctionKey(SOURCE_KINDS.DOME_PARTICIPANT, p.participant_id, p.employee_id)
+                )
+              : null;
+          if (corr) {
+            byEmp.get(key).flat += laborHourCorrection.effectiveClippedMs(
+              leave - join,
+              clippedEnd - clippedStart,
+              corr
+            );
+          } else {
+            byEmp.get(key).intervals.push({ start: clippedStart, end: clippedEnd });
+          }
         }
-        domeLaborMs += [...byEmp.values()].reduce((s, ivs) => s + mergeIntervalsMs(ivs), 0);
+        domeLaborMs += [...byEmp.values()].reduce(
+          (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.flat) || 0),
+          0
+        );
       }
     } catch (_err) {
       /* dome tables may be absent on older DBs */
@@ -415,7 +526,7 @@ function createTankLaborRangeReport(pool, helpers = {}) {
           bulkheadRunningMs += overlapMs(start, end, bounds.startMs, bounds.endMs);
         }
         const { rows: parts } = await pool.query(
-          `SELECT p.employee_id, p.joined_at, p.left_at, s.status, s.ended_at
+          `SELECT p.id AS participant_id, p.employee_id, p.joined_at, p.left_at, s.status, s.ended_at
            FROM bulkhead_labor_participants p
            JOIN bulkhead_labor_sessions s ON s.id = p.session_id
            WHERE s.bulkhead_id = ANY($1::bigint[])
@@ -423,6 +534,20 @@ function createTankLaborRangeReport(pool, helpers = {}) {
              AND COALESCE(p.left_at, s.ended_at, NOW()) >= $2::timestamptz`,
           [ids, bounds.startIso, bounds.endIso]
         );
+        let bhCorr = new Map();
+        try {
+          bhCorr = await laborHourCorrection.getLatestCorrectionsMap(
+            parts
+              .filter((p) => p.participant_id != null && p.employee_id != null)
+              .map((p) => ({
+                source_kind: SOURCE_KINDS.BULKHEAD_PARTICIPANT,
+                source_id: Number(p.participant_id),
+                employee_id: Number(p.employee_id),
+              }))
+          );
+        } catch (_err) {
+          /* optional */
+        }
         const byEmp = new Map();
         for (const p of parts) {
           const join = toMs(p.joined_at);
@@ -432,13 +557,30 @@ function createTankLaborRangeReport(pool, helpers = {}) {
             (p.status === 'active' ? closeMs : toMs(p.ended_at) || closeMs);
           if (leave == null || leave <= join) continue;
           const key = p.employee_id != null ? Number(p.employee_id) : `anon:${p.joined_at}`;
-          if (!byEmp.has(key)) byEmp.set(key, []);
-          byEmp.get(key).push({
-            start: Math.max(join, bounds.startMs),
-            end: Math.min(leave, bounds.endMs, closeMs),
-          });
+          if (!byEmp.has(key)) byEmp.set(key, { intervals: [], flat: 0 });
+          const clippedStart = Math.max(join, bounds.startMs);
+          const clippedEnd = Math.min(leave, bounds.endMs, closeMs);
+          if (clippedEnd <= clippedStart) continue;
+          const corr =
+            p.participant_id != null && p.employee_id != null
+              ? bhCorr.get(
+                  correctionKey(SOURCE_KINDS.BULKHEAD_PARTICIPANT, p.participant_id, p.employee_id)
+                )
+              : null;
+          if (corr) {
+            byEmp.get(key).flat += laborHourCorrection.effectiveClippedMs(
+              leave - join,
+              clippedEnd - clippedStart,
+              corr
+            );
+          } else {
+            byEmp.get(key).intervals.push({ start: clippedStart, end: clippedEnd });
+          }
         }
-        bulkheadLaborMs += [...byEmp.values()].reduce((s, ivs) => s + mergeIntervalsMs(ivs), 0);
+        bulkheadLaborMs += [...byEmp.values()].reduce(
+          (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.flat) || 0),
+          0
+        );
       }
     } catch (_err) {
       /* bulkhead tables may be absent */

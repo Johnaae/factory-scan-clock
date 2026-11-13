@@ -277,12 +277,35 @@ function createPhase3Dome(pool, helpers = {}) {
       [ids]
     );
     const { rows: parts } = await client.query(
-      `SELECT p.session_id, p.employee_id, p.employee_code, p.employee_name, p.hourly_rate, p.joined_at, p.left_at,
+      `SELECT p.id AS participant_id, p.session_id, p.employee_id, p.employee_code, p.employee_name, p.hourly_rate, p.joined_at, p.left_at,
               s.dome_id, s.status, s.ended_at
        FROM dome_labor_participants p JOIN dome_labor_sessions s ON s.id = p.session_id
        WHERE s.dome_id = ANY($1::bigint[])`,
       [ids]
     );
+    let corrMap = new Map();
+    let corrKeyFn = null;
+    let corrEffective = (orig) => Math.max(0, Number(orig) || 0);
+    let domeKind = 'dome_participant';
+    try {
+      const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+      const lhc = createLaborHourCorrection(pool, { nowIso });
+      domeKind = SOURCE_KINDS.DOME_PARTICIPANT;
+      corrKeyFn = correctionKey;
+      corrEffective = (orig, corr) => lhc.effectiveDurationMs(orig, corr);
+      corrMap = await lhc.getLatestCorrectionsMap(
+        parts
+          .filter((p) => p.participant_id != null && p.employee_id != null)
+          .map((p) => ({
+            source_kind: SOURCE_KINDS.DOME_PARTICIPANT,
+            source_id: Number(p.participant_id),
+            employee_id: Number(p.employee_id),
+          })),
+        client
+      );
+    } catch (_err) {
+      /* optional */
+    }
     for (const id of ids) {
       out.set(id, { production_ms: 0, active_since: null, employees: new Map() });
     }
@@ -298,7 +321,10 @@ function createPhase3Dome(pool, helpers = {}) {
       const start = toMs(p.joined_at);
       let end = toMs(p.left_at);
       if (end == null) end = p.status === 'active' ? closeMs : toMs(p.ended_at) || closeMs;
-      const ms = start != null && end > start ? end - start : 0;
+      let ms = start != null && end > start ? end - start : 0;
+      if (corrKeyFn && p.participant_id != null && p.employee_id != null) {
+        ms = corrEffective(ms, corrMap.get(corrKeyFn(domeKind, p.participant_id, p.employee_id)));
+      }
       const key = p.employee_id != null ? `id:${p.employee_id}` : `code:${p.employee_code || p.employee_name}`;
       if (!entry.employees.has(key)) {
         entry.employees.set(key, {
@@ -3009,11 +3035,33 @@ function createPhase3Dome(pool, helpers = {}) {
     const we = new Date(bounds.endIso).getTime();
     if (Number.isNaN(ws) || Number.isNaN(we)) return [];
     const { rows } = await pool.query(
-      `SELECT p.joined_at, p.left_at, s.status, s.ended_at
+      `SELECT p.id AS participant_id, p.joined_at, p.left_at, s.status, s.ended_at
        FROM dome_labor_participants p JOIN dome_labor_sessions s ON s.id = p.session_id
        WHERE p.employee_id = $1 AND p.joined_at < $3::timestamptz AND (p.left_at IS NULL OR p.left_at > $2::timestamptz)`,
       [id, bounds.startIso, bounds.endIso]
     );
+    let corrMap = new Map();
+    let corrKeyFn = null;
+    let corrEffectiveClipped = (full, clipped) => clipped;
+    let domeKind = 'dome_participant';
+    try {
+      const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+      const lhc = createLaborHourCorrection(pool, { nowIso });
+      domeKind = SOURCE_KINDS.DOME_PARTICIPANT;
+      corrKeyFn = correctionKey;
+      corrEffectiveClipped = (full, clipped, corr) => lhc.effectiveClippedMs(full, clipped, corr);
+      corrMap = await lhc.getLatestCorrectionsMap(
+        rows
+          .filter((r) => r.participant_id != null)
+          .map((r) => ({
+            source_kind: SOURCE_KINDS.DOME_PARTICIPANT,
+            source_id: Number(r.participant_id),
+            employee_id: id,
+          }))
+      );
+    } catch (_err) {
+      /* optional */
+    }
     const out = [];
     for (const r of rows) {
       const join = toMs(r.joined_at);
@@ -3022,7 +3070,19 @@ function createPhase3Dome(pool, helpers = {}) {
       if (leave == null) leave = r.status === 'active' ? closeMs : toMs(r.ended_at) || closeMs;
       const start = Math.max(join, ws);
       const end = Math.min(leave, we, closeMs);
-      if (end > start) out.push({ start, end, source: 'dome' });
+      if (end <= start) continue;
+      const corr =
+        corrKeyFn && r.participant_id != null
+          ? corrMap.get(corrKeyFn(domeKind, r.participant_id, id))
+          : null;
+      if (corr) {
+        out.push({
+          flat_ms: corrEffectiveClipped(Math.max(0, leave - join), end - start, corr),
+          source: 'dome',
+        });
+      } else {
+        out.push({ start, end, source: 'dome' });
+      }
     }
     return out;
   }

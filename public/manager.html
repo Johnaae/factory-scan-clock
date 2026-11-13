@@ -13,7 +13,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/styles.css?v=shops-2" />
+    <link rel="stylesheet" href="/styles.css?v=lhc-layout-1" />
     <link rel="stylesheet" href="/status-styles.css" />
   </head>
   <body>
@@ -188,6 +188,21 @@
               </thead>
               <tbody id="dailySummaryBody"><tr><td colspan="10" class="muted">Loading…</td></tr></tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="card manager-card" id="laborHourCorrectionSection">
+        <div class="card-header">
+          <div class="card-header-main">
+            <h2 class="card-title">Correct Labor Hours</h2>
+            <p class="card-kicker">
+              Fix an employee's recorded labor duration when a session was left running (for example overnight).
+              Session start/finish timestamps stay unchanged. This is not Assembly Duration correction.
+            </p>
+          </div>
+          <div class="toolbar">
+            <button id="btnOpenLaborHourCorrection" class="btn btn-sm btn-primary" type="button">Correct Labor Hours</button>
           </div>
         </div>
       </section>
@@ -497,6 +512,199 @@
           <button id="btnCloseAsmDurationHistory" class="btn btn-sm" type="button">Close</button>
         </div>
         <div class="modal-body" id="asmDurationHistoryBody">
+          <p class="muted">Loading…</p>
+        </div>
+      </div>
+    </div>
+
+    <div id="laborHourCorrectBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
+      <div class="modal modal-wide lhc-modal" role="document">
+        <div class="modal-head">
+          <h3 class="modal-title" id="laborHourCorrectTitle">Correct Labor Hours</h3>
+          <button id="btnCloseLaborHourCorrect" class="btn btn-sm" type="button">Close</button>
+        </div>
+        <div class="modal-body lhc-modal-body" id="laborHourCorrectBody">
+          <div id="lhcSearchPane" class="lhc-pane">
+            <div class="lhc-mode-tabs" role="tablist" aria-label="Search mode">
+              <button type="button" class="btn btn-sm btn-primary" id="btnLhcModeEmployee" data-lhc-mode="employee">By Employee</button>
+              <button type="button" class="btn btn-sm" id="btnLhcModeProduct" data-lhc-mode="product">By Product</button>
+            </div>
+            <div id="lhcEmployeeSearch" class="lhc-search-block">
+              <label class="field lhc-field">
+                <span>Employee search</span>
+                <input type="search" id="lhcEmployeeQuery" placeholder="Name or code" autocomplete="off" />
+              </label>
+              <div id="lhcEmployeeResults" class="table-wrap lhc-employee-results"></div>
+              <div class="lhc-date-row">
+                <div class="field lhc-field">
+                  <label for="lhcEmpFrom">From (optional)</label>
+                  <input id="lhcEmpFrom" type="date" />
+                </div>
+                <div class="field lhc-field">
+                  <label for="lhcEmpTo">To (optional)</label>
+                  <input id="lhcEmpTo" type="date" />
+                </div>
+              </div>
+              <p class="muted lhc-selected-emp" id="lhcSelectedEmployee">Select an employee to load work history.</p>
+              <button type="button" class="btn btn-sm btn-primary" id="btnLhcLoadEmployee" disabled>Load Work History</button>
+            </div>
+            <div id="lhcProductSearch" class="lhc-search-block" hidden>
+              <label class="field lhc-field">
+                <span>Production area</span>
+                <select id="lhcProductArea">
+                  <option value="fab">FAB / Tank</option>
+                  <option value="dome">Dome Shop</option>
+                  <option value="bulkhead">Bulkhead Shop</option>
+                  <option value="assembly">Assembly</option>
+                </select>
+              </label>
+              <label class="field lhc-field">
+                <span>Product number</span>
+                <input type="search" id="lhcProductQuery" placeholder="Tank / Dome / Bulkhead number" autocomplete="off" />
+              </label>
+              <div class="lhc-date-row">
+                <div class="field lhc-field">
+                  <label for="lhcProdFrom">From (optional)</label>
+                  <input id="lhcProdFrom" type="date" />
+                </div>
+                <div class="field lhc-field">
+                  <label for="lhcProdTo">To (optional)</label>
+                  <input id="lhcProdTo" type="date" />
+                </div>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary lhc-search-action" id="btnLhcLoadProduct">Search Labor Records</button>
+            </div>
+            <p class="muted lhc-records-hint" id="lhcRecordsHint"></p>
+            <div class="table-wrap table-scroll lhc-records-wrap">
+              <table class="manager-table lhc-records-table" id="lhcRecordsTable">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Employee</th>
+                    <th>Area</th>
+                    <th>Product</th>
+                    <th>Activity</th>
+                    <th>Original</th>
+                    <th>Effective</th>
+                    <th>Status</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="lhcRecordsBody">
+                  <tr><td colspan="9" class="muted">Search by employee or product to list labor records.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="lhcEditPane" class="lhc-pane" hidden>
+            <div class="tank-lifecycle-grid lhc-lifecycle-grid">
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Employee</div>
+                <div class="tank-lifecycle-value" id="lhcEditEmployee">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Production area</div>
+                <div class="tank-lifecycle-value" id="lhcEditArea">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Product</div>
+                <div class="tank-lifecycle-value" id="lhcEditProduct">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Activity / phase</div>
+                <div class="tank-lifecycle-value" id="lhcEditActivity">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Work date</div>
+                <div class="tank-lifecycle-value" id="lhcEditDate">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Session status</div>
+                <div class="tank-lifecycle-value" id="lhcEditStatus">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Original recorded labor</div>
+                <div class="tank-lifecycle-value" id="lhcEditOriginal">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Current effective labor</div>
+                <div class="tank-lifecycle-value" id="lhcEditEffective">—</div>
+              </div>
+            </div>
+            <div class="lhc-duration-row">
+              <label class="field lhc-field lhc-duration-field">
+                <span>Corrected Labor Hours</span>
+                <input type="number" id="lhcEditHours" min="0" step="1" required />
+              </label>
+              <label class="field lhc-field lhc-duration-field">
+                <span>Minutes (0–59)</span>
+                <input type="number" id="lhcEditMinutes" min="0" max="59" step="1" required />
+              </label>
+            </div>
+            <p class="muted" id="lhcEditPreview">Difference: —</p>
+            <label class="field lhc-field">
+              <span>Reason for Correction (required)</span>
+              <textarea id="lhcEditReason" rows="3" maxlength="2000" required placeholder="Example: Employee forgot to finish the session."></textarea>
+            </label>
+            <p class="muted" id="lhcEditHint"></p>
+            <div class="toolbar lhc-actions">
+              <button type="button" class="btn btn-sm" id="btnLhcViewHistory">Correction History</button>
+              <button type="button" class="btn" id="btnLhcBackToSearch">Back</button>
+              <button type="button" class="btn btn-primary" id="btnLhcReview">Review Correction</button>
+            </div>
+          </div>
+
+          <div id="lhcReviewPane" class="lhc-pane" hidden>
+            <div class="tank-lifecycle-grid lhc-lifecycle-grid">
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Employee</div>
+                <div class="tank-lifecycle-value" id="lhcReviewEmployee">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Product</div>
+                <div class="tank-lifecycle-value" id="lhcReviewProduct">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Area</div>
+                <div class="tank-lifecycle-value" id="lhcReviewArea">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Original Labor</div>
+                <div class="tank-lifecycle-value" id="lhcReviewOriginal">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Current Labor</div>
+                <div class="tank-lifecycle-value" id="lhcReviewCurrent">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">New Labor</div>
+                <div class="tank-lifecycle-value" id="lhcReviewNew">—</div>
+              </div>
+              <div class="tank-lifecycle-item">
+                <div class="tank-lifecycle-label">Difference</div>
+                <div class="tank-lifecycle-value" id="lhcReviewDiff">—</div>
+              </div>
+            </div>
+            <p><strong>Reason:</strong></p>
+            <p id="lhcReviewReason" class="muted"></p>
+            <p class="muted" id="lhcReviewHint"></p>
+            <div class="toolbar lhc-actions">
+              <button type="button" class="btn" id="btnLhcBackToEdit">Cancel</button>
+              <button type="button" class="btn btn-primary" id="btnLhcConfirm">Confirm Correction</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="laborHourHistoryBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
+      <div class="modal modal-wide" role="document">
+        <div class="modal-head">
+          <h3 class="modal-title" id="laborHourHistoryTitle">Labor Hours Correction History</h3>
+          <button id="btnCloseLaborHourHistory" class="btn btn-sm" type="button">Close</button>
+        </div>
+        <div class="modal-body" id="laborHourHistoryBody">
           <p class="muted">Loading…</p>
         </div>
       </div>

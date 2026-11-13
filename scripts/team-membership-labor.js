@@ -13,7 +13,10 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
     roundHours2 = (n) => Math.round((Number(n) || 0) * 100) / 100,
     formatDurationSummary,
     displayMachineName = (n) => n,
+    laborHourCorrection = null,
   } = helpers;
+  const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+  const lhc = laborHourCorrection || createLaborHourCorrection(pool, { nowIso });
 
   function toMs(iso) {
     if (!iso) return null;
@@ -38,11 +41,23 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
    * Ensures one employee-minute counts once across concurrent piece sessions.
    */
   function mergeIntervalsMs(intervals) {
-    const sorted = (intervals || [])
-      .filter((iv) => iv && Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start)
+    const list = intervals || [];
+    let flat = 0;
+    for (const iv of list) {
+      if (iv && Number.isFinite(iv.flat_ms) && iv.flat_ms > 0) flat += Number(iv.flat_ms);
+    }
+    const sorted = list
+      .filter(
+        (iv) =>
+          iv &&
+          !Number.isFinite(iv.flat_ms) &&
+          Number.isFinite(iv.start) &&
+          Number.isFinite(iv.end) &&
+          iv.end > iv.start
+      )
       .map((iv) => ({ start: iv.start, end: iv.end }))
       .sort((a, b) => a.start - b.start || a.end - b.end);
-    if (!sorted.length) return 0;
+    if (!sorted.length) return flat;
     let total = 0;
     let curStart = sorted[0].start;
     let curEnd = sorted[0].end;
@@ -57,7 +72,7 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
       }
     }
     total += curEnd - curStart;
-    return total;
+    return total + flat;
   }
 
   function sessionWindowMs(row, closeMs = Date.now()) {
@@ -437,7 +452,7 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
       [id]
     );
     const { rows: sessions } = await pool.query(
-      `SELECT ms.team_id, ms.started_at, ms.finished_at, ms.stopped_at, ms.status, ms.activity_code
+      `SELECT ms.id AS session_id, ms.team_id, ms.started_at, ms.finished_at, ms.stopped_at, ms.status, ms.activity_code
        FROM session_team_members stm
        INNER JOIN machine_sessions ms ON ms.id = stm.session_id
        WHERE stm.employee_id = $1`,
@@ -446,7 +461,10 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
 
     // Collect calendar intervals first, then union so concurrent piece sessions
     // on the same team/winder do not multiply the same real-world minute.
+    // Corrected sessions contribute flat_ms (effective clipped duration) instead of wall intervals.
     const intervals = [];
+    const corrKeys = [];
+    const pending = [];
     for (const row of sessions) {
       const code = String(row.activity_code || '').trim().toUpperCase();
       if (typeof isProductionPhaseCode === 'function' && !isProductionPhaseCode(code)) continue;
@@ -459,6 +477,8 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
       if (boundEnd <= boundStart) continue;
 
       const teamId = Number(row.team_id);
+      let laborStart = null;
+      let laborEnd = null;
       for (const mem of memberships) {
         if (Number(mem.team_id) !== teamId) continue;
         const joinMs = toMs(mem.joined_at);
@@ -466,7 +486,44 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
         if (joinMs == null || leaveMs == null) continue;
         const start = Math.max(boundStart, joinMs);
         const end = Math.min(boundEnd, leaveMs);
-        if (end > start) intervals.push({ start, end, source: 'phase1' });
+        if (end > start) {
+          if (laborStart == null || start < laborStart) laborStart = start;
+          if (laborEnd == null || end > laborEnd) laborEnd = end;
+        }
+      }
+      if (laborStart == null || laborEnd == null || laborEnd <= laborStart) continue;
+      const sid = Number(row.session_id);
+      corrKeys.push({
+        source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
+        source_id: sid,
+        employee_id: id,
+      });
+      pending.push({
+        session_id: sid,
+        start: laborStart,
+        end: laborEnd,
+        fullStart: win.startMs,
+        fullEnd: win.endMs,
+      });
+    }
+    let corrMap = new Map();
+    try {
+      corrMap = await lhc.getLatestCorrectionsMap(corrKeys);
+    } catch (_err) {
+      /* optional */
+    }
+    for (const p of pending) {
+      const corr = corrMap.get(correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, p.session_id, id));
+      if (corr) {
+        const fullMs = Math.max(0, p.fullEnd - p.fullStart);
+        const clippedMs = Math.max(0, p.end - p.start);
+        intervals.push({
+          flat_ms: lhc.effectiveClippedMs(fullMs, clippedMs, corr),
+          source: 'phase1',
+          session_id: p.session_id,
+        });
+      } else {
+        intervals.push({ start: p.start, end: p.end, source: 'phase1', session_id: p.session_id });
       }
     }
     return intervals;
@@ -644,20 +701,68 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
             team_id: Number(row.team_id),
             team_name: row.team_name,
             intervals: [],
+            correctedFlatMs: 0,
             teamIntervals: new Map(),
+            correctionKeys: [],
           });
         }
         const entry = byEmployee.get(key);
-        entry.intervals.push({ start: laborStart, end: laborEnd });
+        entry.correctionKeys.push({
+          source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
+          source_id: Number(row.id),
+          employee_id: key,
+          laborStart,
+          laborEnd,
+        });
+        entry.intervals.push({ start: laborStart, end: laborEnd, session_id: Number(row.id) });
         const tk = String(row.team_name || '');
         if (!entry.teamIntervals.has(tk)) entry.teamIntervals.set(tk, []);
-        entry.teamIntervals.get(tk).push({ start: laborStart, end: laborEnd });
+        entry.teamIntervals.get(tk).push({ start: laborStart, end: laborEnd, session_id: Number(row.id) });
       }
+    }
+
+    // Apply manager labor-hour corrections (duration overrides; timestamps unchanged).
+    try {
+      const allKeys = [];
+      for (const e of byEmployee.values()) {
+        for (const k of e.correctionKeys || []) allKeys.push(k);
+      }
+      const corrMap = await lhc.getLatestCorrectionsMap(allKeys);
+      for (const e of byEmployee.values()) {
+        const kept = [];
+        let flat = 0;
+        for (const iv of e.intervals) {
+          const corr = corrMap.get(
+            correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, iv.session_id, e.employee_id)
+          );
+          if (corr) {
+            flat += Math.max(0, Number(corr.corrected_duration_ms) || 0);
+          } else {
+            kept.push(iv);
+          }
+        }
+        e.intervals = kept;
+        e.correctedFlatMs = flat;
+        // Team display intervals: drop corrected sessions from union; flat not shown per-team.
+        for (const [tk, ivs] of e.teamIntervals.entries()) {
+          e.teamIntervals.set(
+            tk,
+            ivs.filter(
+              (iv) =>
+                !corrMap.get(
+                  correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, iv.session_id, e.employee_id)
+                )
+            )
+          );
+        }
+      }
+    } catch (_err) {
+      /* corrections table may not exist yet */
     }
 
     const member_breakdown = [...byEmployee.values()]
       .map((e) => {
-        const totalMs = mergeIntervalsMs(e.intervals);
+        const totalMs = mergeIntervalsMs(e.intervals) + (Number(e.correctedFlatMs) || 0);
         return {
           employee_id: e.employee_id,
           employee_code: e.employee_code,

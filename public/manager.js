@@ -2704,6 +2704,444 @@ async function openAsmDurationHistoryModal(btn) {
   }
 })();
 
+/* ---------- Correct Labor Hours (manager-only; not Assembly Duration) ---------- */
+const lhcState = {
+  mode: 'employee',
+  selectedEmployee: null,
+  records: [],
+  selectedRecord: null,
+  /** Snapshot at edit-open for optimistic concurrency (do not recompute from inputs). */
+  expectedEffectiveMs: null,
+  pendingHours: 0,
+  pendingMinutes: 0,
+  pendingReason: '',
+  submitting: false,
+  searchTimer: null,
+};
+
+function lhcFmtMs(ms) {
+  const totalMin = Math.round(Math.max(0, Number(ms) || 0) / 60000);
+  return `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`;
+}
+
+function lhcShowPane(name) {
+  const search = document.getElementById('lhcSearchPane');
+  const edit = document.getElementById('lhcEditPane');
+  const review = document.getElementById('lhcReviewPane');
+  if (search) search.hidden = name !== 'search';
+  if (edit) edit.hidden = name !== 'edit';
+  if (review) review.hidden = name !== 'review';
+}
+
+function closeLaborHourCorrectModal() {
+  lhcState.selectedRecord = null;
+  lhcState.submitting = false;
+  const backdrop = document.getElementById('laborHourCorrectBackdrop');
+  if (backdrop) {
+    backdrop.classList.remove('show');
+    backdrop.setAttribute('aria-hidden', 'true');
+  }
+  lhcShowPane('search');
+}
+
+function openLaborHourCorrectModal() {
+  const backdrop = document.getElementById('laborHourCorrectBackdrop');
+  if (!backdrop) return;
+  lhcSetMode('employee');
+  lhcShowPane('search');
+  const hint = document.getElementById('lhcRecordsHint');
+  if (hint) hint.textContent = '';
+  backdrop.classList.add('show');
+  backdrop.setAttribute('aria-hidden', 'false');
+}
+
+function lhcSetMode(mode) {
+  lhcState.mode = mode === 'product' ? 'product' : 'employee';
+  const empBtn = document.getElementById('btnLhcModeEmployee');
+  const prodBtn = document.getElementById('btnLhcModeProduct');
+  const empPane = document.getElementById('lhcEmployeeSearch');
+  const prodPane = document.getElementById('lhcProductSearch');
+  if (empBtn) empBtn.classList.toggle('btn-primary', lhcState.mode === 'employee');
+  if (prodBtn) prodBtn.classList.toggle('btn-primary', lhcState.mode === 'product');
+  if (empPane) empPane.hidden = lhcState.mode !== 'employee';
+  if (prodPane) prodPane.hidden = lhcState.mode !== 'product';
+}
+
+function lhcDateRangeIso(fromId, toId) {
+  const fromEl = document.getElementById(fromId);
+  const toEl = document.getElementById(toId);
+  const from = fromEl && fromEl.value ? `${fromEl.value}T00:00:00.000` : null;
+  const to = toEl && toEl.value ? `${toEl.value}T23:59:59.999` : null;
+  return { from, to };
+}
+
+async function lhcSearchEmployees() {
+  const qEl = document.getElementById('lhcEmployeeQuery');
+  const box = document.getElementById('lhcEmployeeResults');
+  if (!qEl || !box) return;
+  const q = String(qEl.value || '').trim();
+  if (q.length < 1) {
+    box.innerHTML = '';
+    return;
+  }
+  const { data } = await apiJson(
+    `/api/manager/labor-hour-corrections/employees?q=${encodeURIComponent(q)}`
+  );
+  const rows = (data && data.employees) || [];
+  if (!rows.length) {
+    box.innerHTML = '<p class="muted">No matching employees.</p>';
+    return;
+  }
+  box.innerHTML = `<table class="manager-table"><tbody>${rows
+    .map(
+      (e) => `<tr>
+      <td>${escapeHtml(e.name || '')}</td>
+      <td class="muted">${escapeHtml(e.code || '')}</td>
+      <td><button type="button" class="btn btn-sm" data-lhc-emp="${Number(e.id)}" data-lhc-emp-name="${escapeHtml(
+        e.name || ''
+      )}" data-lhc-emp-code="${escapeHtml(e.code || '')}">Select</button></td>
+    </tr>`
+    )
+    .join('')}</tbody></table>`;
+  box.querySelectorAll('[data-lhc-emp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      lhcState.selectedEmployee = {
+        id: Number(btn.getAttribute('data-lhc-emp')),
+        name: btn.getAttribute('data-lhc-emp-name') || '',
+        code: btn.getAttribute('data-lhc-emp-code') || '',
+      };
+      const label = document.getElementById('lhcSelectedEmployee');
+      if (label) {
+        label.textContent = `Selected: ${lhcState.selectedEmployee.name} (${lhcState.selectedEmployee.code || lhcState.selectedEmployee.id})`;
+      }
+      const loadBtn = document.getElementById('btnLhcLoadEmployee');
+      if (loadBtn) loadBtn.disabled = false;
+    });
+  });
+}
+
+function lhcRenderRecords(records) {
+  lhcState.records = Array.isArray(records) ? records : [];
+  const body = document.getElementById('lhcRecordsBody');
+  const hint = document.getElementById('lhcRecordsHint');
+  if (!body) return;
+  if (!lhcState.records.length) {
+    body.innerHTML = '<tr><td colspan="9" class="muted">No labor records found.</td></tr>';
+    if (hint) hint.textContent = 'No matching individual labor records.';
+    return;
+  }
+  if (hint) hint.textContent = `${lhcState.records.length} labor record(s). Select one to correct. Running sessions cannot be corrected until finished.`;
+  body.innerHTML = lhcState.records
+    .map((r, idx) => {
+      const status = r.is_running
+        ? 'Running'
+        : r.has_correction
+          ? `Corrected · ${escapeHtml(r.session_status || 'done')}`
+          : escapeHtml(r.session_status || 'done');
+      const disabled = r.is_running || !r.eligible ? 'disabled' : '';
+      const title = r.is_running ? 'Finish the session first' : 'Correct this record';
+      return `<tr>
+        <td>${escapeHtml(r.work_date || '—')}</td>
+        <td>${escapeHtml(r.employee_name || '—')}</td>
+        <td>${escapeHtml(r.production_area || '—')}</td>
+        <td>${escapeHtml(r.product_number || '—')}</td>
+        <td>${escapeHtml(r.activity_name || r.activity_code || '—')}</td>
+        <td>${escapeHtml(r.original_duration_display || lhcFmtMs(r.original_duration_ms))}</td>
+        <td>${escapeHtml(r.effective_duration_display || lhcFmtMs(r.effective_duration_ms))}${
+          r.has_correction ? ' <span class="muted">(corrected)</span>' : ''
+        }</td>
+        <td>${status}</td>
+        <td><button type="button" class="btn btn-sm" data-lhc-rec="${idx}" ${disabled} title="${title}">Correct</button></td>
+      </tr>`;
+    })
+    .join('');
+  body.querySelectorAll('[data-lhc-rec]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.getAttribute('data-lhc-rec'));
+      const rec = lhcState.records[idx];
+      if (rec) openLhcEditPane(rec);
+    });
+  });
+}
+
+async function lhcLoadEmployeeRecords() {
+  if (!lhcState.selectedEmployee || !lhcState.selectedEmployee.id) return;
+  const { from, to } = lhcDateRangeIso('lhcEmpFrom', 'lhcEmpTo');
+  const qs = new URLSearchParams();
+  if (from) qs.set('from', from);
+  if (to) qs.set('to', to);
+  const { data } = await apiJson(
+    `/api/manager/labor-hour-corrections/by-employee/${lhcState.selectedEmployee.id}?${qs.toString()}`
+  );
+  if (!data || !data.ok) {
+    lhcRenderRecords([]);
+    const hint = document.getElementById('lhcRecordsHint');
+    if (hint) hint.textContent = apiErrorMessage(data, 'Could not load employee labor records.');
+    return;
+  }
+  lhcRenderRecords(data.records || []);
+}
+
+async function lhcLoadProductRecords() {
+  const areaEl = document.getElementById('lhcProductArea');
+  const qEl = document.getElementById('lhcProductQuery');
+  const area = areaEl ? areaEl.value : 'fab';
+  const product = qEl ? String(qEl.value || '').trim() : '';
+  if (!product) {
+    const hint = document.getElementById('lhcRecordsHint');
+    if (hint) hint.textContent = 'Enter a product number.';
+    return;
+  }
+  const { from, to } = lhcDateRangeIso('lhcProdFrom', 'lhcProdTo');
+  const qs = new URLSearchParams({ area, product_number: product });
+  if (from) qs.set('from', from);
+  if (to) qs.set('to', to);
+  const { data } = await apiJson(`/api/manager/labor-hour-corrections/by-product?${qs.toString()}`);
+  if (!data || !data.ok) {
+    lhcRenderRecords([]);
+    const hint = document.getElementById('lhcRecordsHint');
+    if (hint) hint.textContent = apiErrorMessage(data, 'Could not load product labor records.');
+    return;
+  }
+  lhcRenderRecords(data.records || []);
+}
+
+function openLhcEditPane(rec) {
+  if (rec.is_running) {
+    const hint = document.getElementById('lhcRecordsHint');
+    if (hint) {
+      hint.textContent =
+        'Finish this Running session with the existing workflow before correcting labor hours.';
+    }
+    return;
+  }
+  lhcState.selectedRecord = rec;
+  lhcState.expectedEffectiveMs = Number(rec.effective_duration_ms) || 0;
+  lhcShowPane('edit');
+  const setText = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val == null || val === '' ? '—' : String(val);
+  };
+  setText('lhcEditEmployee', rec.employee_name);
+  setText('lhcEditArea', rec.production_area);
+  setText('lhcEditProduct', rec.product_number);
+  setText('lhcEditActivity', rec.activity_name || rec.activity_code);
+  setText('lhcEditDate', rec.work_date);
+  setText('lhcEditStatus', rec.is_running ? 'Running' : rec.session_status || 'done');
+  setText('lhcEditOriginal', rec.original_duration_display || lhcFmtMs(rec.original_duration_ms));
+  setText('lhcEditEffective', rec.effective_duration_display || lhcFmtMs(rec.effective_duration_ms));
+  const effMin = Math.round(Math.max(0, Number(rec.effective_duration_ms) || 0) / 60000);
+  const hoursEl = document.getElementById('lhcEditHours');
+  const minutesEl = document.getElementById('lhcEditMinutes');
+  const reasonEl = document.getElementById('lhcEditReason');
+  const hintEl = document.getElementById('lhcEditHint');
+  if (hoursEl) hoursEl.value = String(Math.floor(effMin / 60));
+  if (minutesEl) minutesEl.value = String(effMin % 60);
+  if (reasonEl) reasonEl.value = '';
+  if (hintEl) hintEl.textContent = '';
+  updateLhcEditPreview();
+}
+
+function updateLhcEditPreview() {
+  const preview = document.getElementById('lhcEditPreview');
+  const rec = lhcState.selectedRecord;
+  if (!preview || !rec) return;
+  const hours = Number(document.getElementById('lhcEditHours')?.value);
+  const minutes = Number(document.getElementById('lhcEditMinutes')?.value);
+  if (!Number.isInteger(hours) || hours < 0 || !Number.isInteger(minutes) || minutes < 0 || minutes > 59) {
+    preview.textContent = 'Difference: enter whole hours and minutes (0–59).';
+    return;
+  }
+  const newMs = hours * 3600000 + minutes * 60000;
+  const cur = Number(rec.effective_duration_ms) || 0;
+  const diff = newMs - cur;
+  const sign = diff >= 0 ? '+' : '-';
+  preview.textContent = `New: ${lhcFmtMs(newMs)} · Difference: ${sign}${lhcFmtMs(Math.abs(diff))}`;
+}
+
+function openLhcReviewPane() {
+  const rec = lhcState.selectedRecord;
+  if (!rec) return;
+  const hours = Number(document.getElementById('lhcEditHours')?.value);
+  const minutes = Number(document.getElementById('lhcEditMinutes')?.value);
+  const reason = String(document.getElementById('lhcEditReason')?.value || '').trim();
+  const hintEl = document.getElementById('lhcEditHint');
+  if (!Number.isInteger(hours) || hours < 0) {
+    if (hintEl) hintEl.textContent = 'Hours must be a non-negative whole number.';
+    return;
+  }
+  if (!Number.isInteger(minutes) || minutes < 0 || minutes > 59) {
+    if (hintEl) hintEl.textContent = 'Minutes must be a whole number from 0 to 59.';
+    return;
+  }
+  if (reason.length < 3) {
+    if (hintEl) hintEl.textContent = 'Enter a reason for the correction (at least 3 characters).';
+    return;
+  }
+  const newMs = hours * 3600000 + minutes * 60000;
+  if (newMs === Number(rec.effective_duration_ms)) {
+    if (hintEl) hintEl.textContent = 'Corrected duration matches the current effective labor hours.';
+    return;
+  }
+  lhcState.pendingHours = hours;
+  lhcState.pendingMinutes = minutes;
+  lhcState.pendingReason = reason;
+  lhcShowPane('review');
+  const setText = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = val == null || val === '' ? '—' : String(val);
+  };
+  setText('lhcReviewEmployee', rec.employee_name);
+  setText('lhcReviewProduct', rec.product_number);
+  setText('lhcReviewArea', rec.production_area);
+  setText('lhcReviewOriginal', rec.original_duration_display || lhcFmtMs(rec.original_duration_ms));
+  setText('lhcReviewCurrent', rec.effective_duration_display || lhcFmtMs(rec.effective_duration_ms));
+  setText('lhcReviewNew', lhcFmtMs(newMs));
+  const diff = newMs - (Number(rec.effective_duration_ms) || 0);
+  setText('lhcReviewDiff', `${diff >= 0 ? '+' : '-'}${lhcFmtMs(Math.abs(diff))}`);
+  const reasonEl = document.getElementById('lhcReviewReason');
+  if (reasonEl) reasonEl.textContent = reason;
+  const reviewHint = document.getElementById('lhcReviewHint');
+  if (reviewHint) reviewHint.textContent = '';
+}
+
+async function confirmLhcCorrection() {
+  const rec = lhcState.selectedRecord;
+  if (!rec || lhcState.submitting) return;
+  const btn = document.getElementById('btnLhcConfirm');
+  const hint = document.getElementById('lhcReviewHint');
+  lhcState.submitting = true;
+  if (btn) btn.disabled = true;
+  try {
+    const { data } = await apiJson('/api/manager/labor-hour-corrections', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        source_kind: rec.source_kind,
+        source_id: rec.source_id,
+        employee_id: rec.employee_id,
+        duration_hours: lhcState.pendingHours,
+        duration_minutes: lhcState.pendingMinutes,
+        reason: lhcState.pendingReason,
+        expected_effective_ms:
+          lhcState.expectedEffectiveMs != null ? lhcState.expectedEffectiveMs : rec.effective_duration_ms,
+      }),
+    });
+    if (!data || !data.ok) {
+      if (hint) hint.textContent = apiErrorMessage(data, 'Could not save labor hour correction.');
+      return;
+    }
+    closeLaborHourCorrectModal();
+    window.alert(data.message || 'Labor hours corrected. Reports will use the new effective duration.');
+  } finally {
+    lhcState.submitting = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+function closeLaborHourHistoryModal() {
+  const backdrop = document.getElementById('laborHourHistoryBackdrop');
+  if (backdrop) {
+    backdrop.classList.remove('show');
+    backdrop.setAttribute('aria-hidden', 'true');
+  }
+}
+
+async function openLaborHourHistoryModal() {
+  const rec = lhcState.selectedRecord;
+  if (!rec) return;
+  const backdrop = document.getElementById('laborHourHistoryBackdrop');
+  const body = document.getElementById('laborHourHistoryBody');
+  const title = document.getElementById('laborHourHistoryTitle');
+  if (!backdrop || !body) return;
+  if (title) {
+    title.textContent = `Labor Hours Correction History · ${rec.employee_name || ''} · ${rec.product_number || ''}`;
+  }
+  body.innerHTML = '<p class="muted">Loading…</p>';
+  backdrop.classList.add('show');
+  backdrop.setAttribute('aria-hidden', 'false');
+  const qs = new URLSearchParams({
+    source_kind: rec.source_kind,
+    source_id: String(rec.source_id),
+    employee_id: String(rec.employee_id),
+  });
+  const { data } = await apiJson(`/api/manager/labor-hour-corrections/history?${qs.toString()}`);
+  const rows = (data && data.corrections) || [];
+  if (!rows.length) {
+    body.innerHTML = '<p class="muted">No labor hour corrections recorded for this session yet.</p>';
+    return;
+  }
+  body.innerHTML = `<div class="table-wrap"><table class="manager-table">
+    <thead><tr><th>When</th><th>By</th><th>Previous</th><th>Corrected to</th><th>Original</th><th>Reason</th></tr></thead>
+    <tbody>${rows
+      .map(
+        (c) => `<tr>
+      <td>${escapeHtml(fmtIso(c.corrected_at))}</td>
+      <td>${escapeHtml(c.corrected_by_name || '—')}</td>
+      <td>${escapeHtml(c.previous_effective_duration_display || lhcFmtMs(c.previous_effective_duration_ms))}</td>
+      <td>${escapeHtml(c.corrected_duration_display || lhcFmtMs(c.corrected_duration_ms))}</td>
+      <td>${escapeHtml(c.original_duration_display || lhcFmtMs(c.original_duration_ms))}</td>
+      <td>${escapeHtml(c.reason || '')}</td>
+    </tr>`
+      )
+      .join('')}</tbody></table></div>`;
+}
+
+(function wireLaborHourCorrectionUi() {
+  const openBtn = document.getElementById('btnOpenLaborHourCorrection');
+  if (openBtn) openBtn.addEventListener('click', openLaborHourCorrectModal);
+  const closeBtn = document.getElementById('btnCloseLaborHourCorrect');
+  if (closeBtn) closeBtn.addEventListener('click', closeLaborHourCorrectModal);
+  const backdrop = document.getElementById('laborHourCorrectBackdrop');
+  if (backdrop) {
+    backdrop.addEventListener('click', (ev) => {
+      if (ev.target === backdrop) closeLaborHourCorrectModal();
+    });
+  }
+  const empMode = document.getElementById('btnLhcModeEmployee');
+  const prodMode = document.getElementById('btnLhcModeProduct');
+  if (empMode) empMode.addEventListener('click', () => lhcSetMode('employee'));
+  if (prodMode) prodMode.addEventListener('click', () => lhcSetMode('product'));
+  const qEl = document.getElementById('lhcEmployeeQuery');
+  if (qEl) {
+    qEl.addEventListener('input', () => {
+      clearTimeout(lhcState.searchTimer);
+      lhcState.searchTimer = setTimeout(() => void lhcSearchEmployees(), 250);
+    });
+  }
+  const loadEmp = document.getElementById('btnLhcLoadEmployee');
+  if (loadEmp) loadEmp.addEventListener('click', () => void lhcLoadEmployeeRecords());
+  const loadProd = document.getElementById('btnLhcLoadProduct');
+  if (loadProd) loadProd.addEventListener('click', () => void lhcLoadProductRecords());
+  const hoursEl = document.getElementById('lhcEditHours');
+  const minutesEl = document.getElementById('lhcEditMinutes');
+  if (hoursEl) hoursEl.addEventListener('input', updateLhcEditPreview);
+  if (minutesEl) minutesEl.addEventListener('input', updateLhcEditPreview);
+  const backSearch = document.getElementById('btnLhcBackToSearch');
+  if (backSearch) {
+    backSearch.addEventListener('click', () => {
+      lhcState.selectedRecord = null;
+      lhcShowPane('search');
+    });
+  }
+  const reviewBtn = document.getElementById('btnLhcReview');
+  if (reviewBtn) reviewBtn.addEventListener('click', openLhcReviewPane);
+  const backEdit = document.getElementById('btnLhcBackToEdit');
+  if (backEdit) backEdit.addEventListener('click', () => lhcShowPane('edit'));
+  const confirmBtn = document.getElementById('btnLhcConfirm');
+  if (confirmBtn) confirmBtn.addEventListener('click', () => void confirmLhcCorrection());
+  const histBtn = document.getElementById('btnLhcViewHistory');
+  if (histBtn) histBtn.addEventListener('click', () => void openLaborHourHistoryModal());
+  const closeHist = document.getElementById('btnCloseLaborHourHistory');
+  if (closeHist) closeHist.addEventListener('click', closeLaborHourHistoryModal);
+  const histBackdrop = document.getElementById('laborHourHistoryBackdrop');
+  if (histBackdrop) {
+    histBackdrop.addEventListener('click', (ev) => {
+      if (ev.target === histBackdrop) closeLaborHourHistoryModal();
+    });
+  }
+})();
+
 function expandPieceHistoryForPrint() {
   if (!tankReportBody) return;
   tankReportBody.querySelectorAll('.piece-history-item.has-activity').forEach((el) => {

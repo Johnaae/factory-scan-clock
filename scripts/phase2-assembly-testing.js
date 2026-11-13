@@ -4059,7 +4059,7 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
     }
     const { rows } = await pool.query(
       `SELECT s.id AS session_id, s.stage, s.status, s.started_at, s.ended_at,
-              p.employee_id, p.employee_code, p.employee_name, p.joined_at, p.left_at
+              p.id AS participant_id, p.employee_id, p.employee_code, p.employee_name, p.joined_at, p.left_at
        FROM stage_labor_sessions s
        JOIN stage_labor_participants p ON p.session_id = s.id
        WHERE s.tank_id = $1
@@ -4071,12 +4071,37 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
     const byEmployeeMap = new Map();
     const byStageMap = new Map();
     let totalMs = 0;
+    let corrMap = new Map();
+    try {
+      const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+      const lhc = createLaborHourCorrection(pool, { nowIso });
+      corrMap = await lhc.getLatestCorrectionsMap(
+        rows
+          .filter((r) => r.participant_id != null && r.employee_id != null)
+          .map((r) => ({
+            source_kind: SOURCE_KINDS.ASSEMBLY_PARTICIPANT,
+            source_id: Number(r.participant_id),
+            employee_id: Number(r.employee_id),
+          }))
+      );
+      var _asmCorrKey = correctionKey;
+      var _asmKind = SOURCE_KINDS.ASSEMBLY_PARTICIPANT;
+      var _asmEffective = (orig, corr) => lhc.effectiveDurationMs(orig, corr);
+    } catch (_err) {
+      var _asmCorrKey = null;
+      var _asmKind = 'assembly_participant';
+      var _asmEffective = (orig) => Math.max(0, Number(orig) || 0);
+    }
 
     for (const row of rows) {
       const joinMs = toMs(row.joined_at);
       if (joinMs == null) continue;
       const leaveMs = toMs(row.left_at) || (row.status === 'active' && row.left_at == null ? closeMs : toMs(row.ended_at) || closeMs);
-      const ms = Math.max(0, leaveMs - joinMs);
+      let ms = Math.max(0, leaveMs - joinMs);
+      if (_asmCorrKey && row.participant_id != null && row.employee_id != null) {
+        const corr = corrMap.get(_asmCorrKey(_asmKind, row.participant_id, row.employee_id));
+        ms = _asmEffective(ms, corr);
+      }
       const stage = String(row.stage || '').toUpperCase();
       // TESTING is QA/QC only — never production labor totals.
       const isProductionLabor = stage === STAGE_CODES.ASSEMBLY || stage === STAGE_CODES.CORRECTION;

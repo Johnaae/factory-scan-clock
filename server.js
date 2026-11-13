@@ -5069,6 +5069,10 @@ const assemblyEmployees = createAssemblyEmployeeWorkflow(pool, {
 const { createAssemblyDurationCorrection } = require('./scripts/assembly-duration-correction');
 const assemblyDurationCorrection = createAssemblyDurationCorrection(pool, { nowIso });
 
+/** Manager-only Correct Labor Hours (employee labor duration overrides; timestamps preserved). */
+const { createLaborHourCorrection } = require('./scripts/labor-hour-correction');
+const laborHourCorrection = createLaborHourCorrection(pool, { nowIso });
+
 /** Temporary Dome Shop Start handoff (close prior labor/memberships; never touches home team_members). */
 const { createPhase3EmployeeClaim } = require('./scripts/phase3-employee-claim');
 const phase3Claim = createPhase3EmployeeClaim(pool, { nowIso, phase2 });
@@ -8142,6 +8146,109 @@ app.get('/api/manager/tanks/:id/assembly-duration-corrections', async (req, res)
       ok: false,
       error: 'server_error',
       message: 'Could not load Assembly Duration correction history.',
+    });
+  }
+});
+
+function requireManagerOnlyJson(req, res) {
+  const auth = currentManagerFromSession(req);
+  if (!auth) {
+    res.status(401).json({ ok: false, error: 'not_authenticated', message: 'Manager login required.' });
+    return null;
+  }
+  if (!isRoleAllowed(auth.role, [ROLE.MANAGER])) {
+    res.status(403).json({ ok: false, error: 'forbidden', message: 'Managers only.' });
+    return null;
+  }
+  return auth;
+}
+
+/** Manager-only: search employees for Correct Labor Hours. */
+app.get('/api/manager/labor-hour-corrections/employees', async (req, res) => {
+  const auth = requireManagerOnlyJson(req, res);
+  if (!auth) return;
+  try {
+    const rows = await laborHourCorrection.searchEmployees(req.query.q || req.query.query || '', 30);
+    return res.json({ ok: true, employees: rows });
+  } catch (err) {
+    console.error('[manager labor hour employee search]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not search employees.' });
+  }
+});
+
+/** Manager-only: list labor records by employee. */
+app.get('/api/manager/labor-hour-corrections/by-employee/:employeeId', async (req, res) => {
+  const auth = requireManagerOnlyJson(req, res);
+  if (!auth) return;
+  try {
+    const result = await laborHourCorrection.listRecordsByEmployee(req.params.employeeId, {
+      from: req.query.from || null,
+      to: req.query.to || null,
+      area: req.query.area || null,
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body || result);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[manager labor hour by employee]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not load employee labor records.' });
+  }
+});
+
+/** Manager-only: list labor records by product. */
+app.get('/api/manager/labor-hour-corrections/by-product', async (req, res) => {
+  const auth = requireManagerOnlyJson(req, res);
+  if (!auth) return;
+  try {
+    const result = await laborHourCorrection.listRecordsByProduct({
+      area: req.query.area || null,
+      product_number: req.query.product_number || req.query.q || null,
+      from: req.query.from || null,
+      to: req.query.to || null,
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body || result);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[manager labor hour by product]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not load product labor records.' });
+  }
+});
+
+/** Manager-only: correction history for one labor record. */
+app.get('/api/manager/labor-hour-corrections/history', async (req, res) => {
+  const auth = requireManagerOnlyJson(req, res);
+  if (!auth) return;
+  try {
+    const result = await laborHourCorrection.listCorrectionHistory(
+      req.query.source_kind,
+      req.query.source_id,
+      req.query.employee_id
+    );
+    if (!result.ok) return res.status(result.status || 400).json(result.body || result);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[manager labor hour history]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not load correction history.' });
+  }
+});
+
+/** Manager-only: save Correct Labor Hours (append-only; does not rewrite timestamps). */
+app.post('/api/manager/labor-hour-corrections', async (req, res) => {
+  const auth = requireManagerOnlyJson(req, res);
+  if (!auth) return;
+  try {
+    const body = req.body || {};
+    const result = await laborHourCorrection.correctLaborHours(body, {
+      user_id: auth.id || auth.user_id || null,
+      name: auth.name || auth.username || 'Manager',
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body || result);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[manager labor hour correction]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not correct labor hours.',
     });
   }
 });

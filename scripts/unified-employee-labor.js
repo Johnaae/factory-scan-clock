@@ -10,11 +10,23 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
   const mergeIntervalsMs =
     helpers.mergeIntervalsMs ||
     function defaultMerge(intervals) {
-      const sorted = (intervals || [])
-        .filter((iv) => iv && Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start)
+      const list = intervals || [];
+      let flat = 0;
+      for (const iv of list) {
+        if (iv && Number.isFinite(iv.flat_ms) && iv.flat_ms > 0) flat += Number(iv.flat_ms);
+      }
+      const sorted = list
+        .filter(
+          (iv) =>
+            iv &&
+            !Number.isFinite(iv.flat_ms) &&
+            Number.isFinite(iv.start) &&
+            Number.isFinite(iv.end) &&
+            iv.end > iv.start
+        )
         .map((iv) => ({ start: iv.start, end: iv.end }))
         .sort((a, b) => a.start - b.start || a.end - b.end);
-      if (!sorted.length) return 0;
+      if (!sorted.length) return flat;
       let total = 0;
       let curStart = sorted[0].start;
       let curEnd = sorted[0].end;
@@ -29,21 +41,35 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
         }
       }
       total += curEnd - curStart;
-      return total;
+      return total + flat;
     };
   const mergeIntervals =
     helpers.mergeIntervals ||
     function defaultMergeList(intervals) {
-      const sorted = (intervals || [])
-        .filter((iv) => iv && Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start)
+      const list = intervals || [];
+      const flats = list.filter((iv) => iv && Number.isFinite(iv.flat_ms) && iv.flat_ms > 0);
+      const sorted = list
+        .filter(
+          (iv) =>
+            iv &&
+            !Number.isFinite(iv.flat_ms) &&
+            Number.isFinite(iv.start) &&
+            Number.isFinite(iv.end) &&
+            iv.end > iv.start
+        )
         .map((iv) => ({
           start: iv.start,
           end: iv.end,
           source: iv.source || null,
         }))
         .sort((a, b) => a.start - b.start || a.end - b.end);
-      if (!sorted.length) return [];
-      const out = [];
+      const out = flats.map((iv) => ({
+        start: null,
+        end: null,
+        flat_ms: Number(iv.flat_ms),
+        source: iv.source || 'corrected',
+      }));
+      if (!sorted.length) return out;
       let cur = { ...sorted[0] };
       for (let i = 1; i < sorted.length; i += 1) {
         const iv = sorted[i];
@@ -104,7 +130,7 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
     if (Number.isNaN(ws) || Number.isNaN(we)) return [];
 
     const { rows } = await pool.query(
-      `SELECT p.joined_at, p.left_at, s.status AS session_status, s.ended_at, s.stage
+      `SELECT p.id AS participant_id, p.joined_at, p.left_at, s.status AS session_status, s.ended_at, s.stage
        FROM stage_labor_participants p
        JOIN stage_labor_sessions s ON s.id = p.session_id
        WHERE p.employee_id = $1
@@ -113,6 +139,29 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
          AND (p.left_at IS NULL OR p.left_at > $2::timestamptz)`,
       [id, bounds.startIso, bounds.endIso]
     );
+
+    let corrMap = new Map();
+    let corrKeyFn = null;
+    let corrEffectiveClipped = (full, clipped) => clipped;
+    let asmKind = 'assembly_participant';
+    try {
+      const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+      const lhc = createLaborHourCorrection(pool, { nowIso });
+      asmKind = SOURCE_KINDS.ASSEMBLY_PARTICIPANT;
+      corrKeyFn = correctionKey;
+      corrEffectiveClipped = (full, clipped, corr) => lhc.effectiveClippedMs(full, clipped, corr);
+      corrMap = await lhc.getLatestCorrectionsMap(
+        rows
+          .filter((r) => r.participant_id != null)
+          .map((r) => ({
+            source_kind: SOURCE_KINDS.ASSEMBLY_PARTICIPANT,
+            source_id: Number(r.participant_id),
+            employee_id: id,
+          }))
+      );
+    } catch (_err) {
+      /* optional */
+    }
 
     const intervals = [];
     for (const row of rows) {
@@ -128,12 +177,26 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
       }
       const start = Math.max(joinMs, ws);
       const end = Math.min(leaveMs, we, closeMs);
-      if (end > start) {
+      if (end <= start) continue;
+      const stage = String(row.stage || '').toUpperCase() || null;
+      const corr =
+        corrKeyFn && row.participant_id != null
+          ? corrMap.get(corrKeyFn(asmKind, row.participant_id, id))
+          : null;
+      if (corr) {
+        const fullMs = Math.max(0, leaveMs - joinMs);
+        const clippedMs = end - start;
+        intervals.push({
+          flat_ms: corrEffectiveClipped(fullMs, clippedMs, corr),
+          source: 'phase2',
+          stage,
+        });
+      } else {
         intervals.push({
           start,
           end,
           source: 'phase2',
-          stage: String(row.stage || '').toUpperCase() || null,
+          stage,
         });
       }
     }

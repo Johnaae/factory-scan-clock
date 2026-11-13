@@ -859,6 +859,7 @@ UPDATE machines SET workflow = 'winding' WHERE workflow = 'winding' OR name ILIK
 
   await ensureEmployeeShopsSchema(client, log);
   await ensureAssemblyDurationCorrectionsSchema(client, log);
+  await ensureLaborHourCorrectionsSchema(client, log);
   await ensurePhase3DomeSchema(client, log);
   await ensurePhase3DomeSoftDelete(client, log);
   await ensurePhase3DomePieceInstall(client, log);
@@ -913,6 +914,56 @@ async function ensureAssemblyDurationCorrectionsSchema(client, log = console) {
     `);
   } catch (err) {
     log.warn('[migration] assembly_duration_corrections (noncritical):', err.message);
+  }
+}
+
+/**
+ * Manager-only Correct Labor Hours audit (append-only).
+ * Does not rewrite session/participant timestamps. Mirrors migrate-labor-hour-corrections.sql.
+ */
+const LABOR_HOUR_CORRECTIONS_SQL = `
+CREATE TABLE IF NOT EXISTS labor_hour_corrections (
+  id BIGSERIAL PRIMARY KEY,
+  source_kind TEXT NOT NULL
+    CHECK (source_kind IN (
+      'fab_session_employee',
+      'assembly_participant',
+      'dome_participant',
+      'bulkhead_participant'
+    )),
+  source_id BIGINT NOT NULL,
+  employee_id BIGINT NOT NULL REFERENCES employees(id) ON DELETE CASCADE,
+  production_area TEXT NOT NULL,
+  product_type TEXT,
+  product_id BIGINT,
+  product_number TEXT,
+  activity_code TEXT,
+  activity_name TEXT,
+  work_date DATE,
+  original_duration_ms BIGINT NOT NULL CHECK (original_duration_ms >= 0),
+  previous_effective_duration_ms BIGINT NOT NULL CHECK (previous_effective_duration_ms >= 0),
+  corrected_duration_ms BIGINT NOT NULL CHECK (corrected_duration_ms >= 0),
+  reason TEXT NOT NULL,
+  corrected_by_user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  corrected_by_name TEXT,
+  corrected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  details JSONB
+);
+CREATE INDEX IF NOT EXISTS idx_labor_hour_corrections_source
+  ON labor_hour_corrections (source_kind, source_id, employee_id, corrected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_labor_hour_corrections_employee
+  ON labor_hour_corrections (employee_id, corrected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_labor_hour_corrections_product
+  ON labor_hour_corrections (product_type, product_id, corrected_at DESC);
+CREATE INDEX IF NOT EXISTS idx_labor_hour_corrections_when
+  ON labor_hour_corrections (corrected_at DESC);
+`;
+
+async function ensureLaborHourCorrectionsSchema(client, log = console) {
+  try {
+    await client.query(LABOR_HOUR_CORRECTIONS_SQL);
+  } catch (err) {
+    log.warn('[migration] labor_hour_corrections (noncritical):', err.message);
   }
 }
 
@@ -1460,6 +1511,7 @@ async function runSchemaMigration(client, options = {}) {
 
     await ensureEmployeeShopsSchema(client, log);
     await ensureAssemblyDurationCorrectionsSchema(client, log);
+    await ensureLaborHourCorrectionsSchema(client, log);
     await ensurePhase3DomeSchema(client, log);
     await ensurePhase3DomeSoftDelete(client, log);
     await ensurePhase3DomePieceInstall(client, log);
@@ -1506,6 +1558,8 @@ module.exports = {
   EMPLOYEE_SHOPS_SQL,
   ensureAssemblyDurationCorrectionsSchema,
   ASSEMBLY_DURATION_CORRECTIONS_SQL,
+  ensureLaborHourCorrectionsSchema,
+  LABOR_HOUR_CORRECTIONS_SQL,
   ensurePhase3DomeSchema,
   ensurePhase3DomeSoftDelete,
   ensurePhase3DomePieceInstall,

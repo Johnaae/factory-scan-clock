@@ -392,13 +392,35 @@ function createPhase3Bulkhead(pool, helpers = {}) {
     if (!ids.length) return out;
     const { rows } = await pool.query(
       `SELECT s.id AS session_id, s.bulkhead_id, s.status, s.started_at, s.ended_at,
-              p.employee_id, p.employee_name, p.joined_at, p.left_at
+              p.id AS participant_id, p.employee_id, p.employee_name, p.joined_at, p.left_at
        FROM bulkhead_labor_sessions s
        LEFT JOIN bulkhead_labor_participants p ON p.session_id = s.id
        WHERE s.bulkhead_id = ANY($1::bigint[])`,
       [ids]
     );
     const now = Number.isFinite(closeMs) ? closeMs : Date.now();
+    let corrMap = new Map();
+    let corrKeyFn = null;
+    let corrEffective = (orig) => Math.max(0, Number(orig) || 0);
+    let bhKind = 'bulkhead_participant';
+    try {
+      const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+      const lhc = createLaborHourCorrection(pool, { nowIso });
+      bhKind = SOURCE_KINDS.BULKHEAD_PARTICIPANT;
+      corrKeyFn = correctionKey;
+      corrEffective = (orig, corr) => lhc.effectiveDurationMs(orig, corr);
+      corrMap = await lhc.getLatestCorrectionsMap(
+        rows
+          .filter((r) => r.participant_id != null && r.employee_id != null)
+          .map((r) => ({
+            source_kind: SOURCE_KINDS.BULKHEAD_PARTICIPANT,
+            source_id: Number(r.participant_id),
+            employee_id: Number(r.employee_id),
+          }))
+      );
+    } catch (_err) {
+      /* optional */
+    }
     for (const r of rows) {
       const id = Number(r.bulkhead_id);
       if (!out.has(id)) {
@@ -434,15 +456,22 @@ function createPhase3Bulkhead(pool, helpers = {}) {
           left = r.status === 'active' ? now : r.ended_at ? new Date(r.ended_at).getTime() : now;
         }
         if (!Number.isNaN(joined) && left > joined) {
+          let addMs = left - joined;
+          if (corrKeyFn && r.participant_id != null) {
+            addMs = corrEffective(
+              addMs,
+              corrMap.get(corrKeyFn(bhKind, r.participant_id, r.employee_id))
+            );
+          }
           const eid = Number(r.employee_id);
           const prev = entry.by_employee.get(eid) || {
             employee_id: eid,
             employee_name: r.employee_name,
             labor_ms: 0,
           };
-          prev.labor_ms += left - joined;
+          prev.labor_ms += addMs;
           entry.by_employee.set(eid, prev);
-          entry.labor_ms += left - joined;
+          entry.labor_ms += addMs;
         }
       }
     }
@@ -1360,13 +1389,35 @@ function createPhase3Bulkhead(pool, helpers = {}) {
     const we = new Date(endIso).getTime();
     if (Number.isNaN(ws) || Number.isNaN(we)) return [];
     const { rows } = await pool.query(
-      `SELECT p.joined_at, p.left_at, s.status, s.ended_at
+      `SELECT p.id AS participant_id, p.joined_at, p.left_at, s.status, s.ended_at
        FROM bulkhead_labor_participants p
        JOIN bulkhead_labor_sessions s ON s.id = p.session_id
        WHERE p.employee_id = $1 AND p.joined_at < $3::timestamptz
          AND (p.left_at IS NULL OR p.left_at > $2::timestamptz)`,
       [id, startIso, endIso]
     );
+    let corrMap = new Map();
+    let corrKeyFn = null;
+    let corrEffectiveClipped = (full, clipped) => clipped;
+    let bhKind = 'bulkhead_participant';
+    try {
+      const { createLaborHourCorrection, SOURCE_KINDS, correctionKey } = require('./labor-hour-correction');
+      const lhc = createLaborHourCorrection(pool, { nowIso });
+      bhKind = SOURCE_KINDS.BULKHEAD_PARTICIPANT;
+      corrKeyFn = correctionKey;
+      corrEffectiveClipped = (full, clipped, corr) => lhc.effectiveClippedMs(full, clipped, corr);
+      corrMap = await lhc.getLatestCorrectionsMap(
+        rows
+          .filter((r) => r.participant_id != null)
+          .map((r) => ({
+            source_kind: SOURCE_KINDS.BULKHEAD_PARTICIPANT,
+            source_id: Number(r.participant_id),
+            employee_id: id,
+          }))
+      );
+    } catch (_err) {
+      /* optional */
+    }
     const out = [];
     for (const r of rows) {
       const join = new Date(r.joined_at).getTime();
@@ -1378,7 +1429,19 @@ function createPhase3Bulkhead(pool, helpers = {}) {
       if (Number.isNaN(leave)) leave = closeMs;
       const start = Math.max(join, ws);
       const end = Math.min(leave, we, closeMs);
-      if (end > start) out.push({ start, end, source: 'bulkhead' });
+      if (end <= start) continue;
+      const corr =
+        corrKeyFn && r.participant_id != null
+          ? corrMap.get(corrKeyFn(bhKind, r.participant_id, id))
+          : null;
+      if (corr) {
+        out.push({
+          flat_ms: corrEffectiveClipped(Math.max(0, leave - join), end - start, corr),
+          source: 'bulkhead',
+        });
+      } else {
+        out.push({ start, end, source: 'bulkhead' });
+      }
     }
     return out;
   }

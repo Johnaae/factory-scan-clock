@@ -6104,3 +6104,181 @@ table.fj-table tbody tr:hover {
   padding: 2px 8px;
   font-size: 11px;
 }
+
+/* ——— Correct Labor Hours modal (layout only) ——— */
+#laborHourCorrectBackdrop {
+  padding: 16px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  align-items: flex-start;
+  justify-content: center;
+}
+
+#laborHourCorrectBackdrop .lhc-modal {
+  width: min(920px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  max-height: min(92vh, 900px);
+  margin: min(4vh, 24px) auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+#laborHourCorrectBackdrop .lhc-modal .modal-head {
+  flex: 0 0 auto;
+  padding-left: 20px;
+  padding-right: 20px;
+  box-sizing: border-box;
+}
+
+#laborHourCorrectBackdrop .lhc-modal-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 16px 20px 20px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  display: block;
+}
+
+#laborHourCorrectBackdrop .lhc-pane,
+#laborHourCorrectBackdrop .lhc-search-block,
+#laborHourCorrectBackdrop .lhc-field,
+#laborHourCorrectBackdrop .lhc-mode-tabs,
+#laborHourCorrectBackdrop .lhc-date-row,
+#laborHourCorrectBackdrop .lhc-duration-row {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+#laborHourCorrectBackdrop .lhc-mode-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+#laborHourCorrectBackdrop .lhc-mode-tabs .btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+#laborHourCorrectBackdrop .lhc-field input,
+#laborHourCorrectBackdrop .lhc-field select,
+#laborHourCorrectBackdrop .lhc-field textarea {
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#laborHourCorrectBackdrop .lhc-date-row,
+#laborHourCorrectBackdrop .lhc-duration-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+  margin-top: 10px;
+  max-width: min(440px, 100%);
+}
+
+#laborHourCorrectBackdrop .lhc-duration-row {
+  margin: 8px 0;
+  max-width: min(480px, 100%);
+}
+
+#laborHourCorrectBackdrop .lhc-search-action,
+#laborHourCorrectBackdrop .lhc-selected-emp,
+#laborHourCorrectBackdrop .lhc-records-hint {
+  margin-top: 10px;
+}
+
+#laborHourCorrectBackdrop .lhc-employee-results {
+  margin-top: 8px;
+  max-height: 160px;
+  overflow: auto;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#laborHourCorrectBackdrop .lhc-records-wrap {
+  margin-top: 8px;
+  max-height: min(42vh, 360px);
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-x: auto;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+#laborHourCorrectBackdrop .lhc-records-table {
+  width: 100%;
+  min-width: 720px;
+  box-sizing: border-box;
+}
+
+#laborHourCorrectBackdrop .lhc-records-table th,
+#laborHourCorrectBackdrop .lhc-records-table td {
+  padding: 10px 12px;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+#laborHourCorrectBackdrop .lhc-lifecycle-grid {
+  margin-bottom: 12px;
+  width: 100%;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+#laborHourCorrectBackdrop .lhc-actions {
+  gap: 8px;
+  margin-top: 12px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  #laborHourCorrectBackdrop {
+    padding: 12px;
+  }
+
+  #laborHourCorrectBackdrop .lhc-modal {
+    width: calc(100vw - 24px);
+    max-width: calc(100vw - 24px);
+    max-height: 94vh;
+    margin: 8px auto;
+    border-radius: 16px;
+  }
+
+  #laborHourCorrectBackdrop .lhc-modal .modal-head,
+  #laborHourCorrectBackdrop .lhc-modal-body {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+
+  #laborHourCorrectBackdrop .lhc-date-row,
+  #laborHourCorrectBackdrop .lhc-duration-row {
+    grid-template-columns: 1fr;
+    max-width: 100%;
+  }
+
+  #laborHourCorrectBackdrop .lhc-records-table {
+    min-width: 640px;
+  }
+
+  #laborHourCorrectBackdrop .lhc-mode-tabs .btn {
+    min-height: 36px;
+    padding: 0 14px;
+  }
+}
