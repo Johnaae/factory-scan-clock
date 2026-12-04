@@ -4343,6 +4343,412 @@ textarea:focus-visible,
   background: #f8fafc;
 }
 
+/* ---- Tank table: dedicated Dome column ---- */
+.manager-layout .manager-table--tanks {
+  /* Compact columns; horizontal scroll only appears on genuinely narrow viewports. */
+  min-width: 1040px;
+}
+/* Same specificity family as the generic .manager-table-wrap rules so the compact padding wins. */
+.manager-layout .manager-table-wrap table.manager-table--tanks th,
+.manager-layout .manager-table-wrap table.manager-table--tanks td {
+  padding-left: 5px;
+  padding-right: 5px;
+}
+.manager-layout .manager-table-wrap table.manager-table--tanks th {
+  letter-spacing: 0.04em;
+}
+.manager-layout .manager-table-wrap table.manager-table--tanks td {
+  font-size: 14px;
+}
+.manager-layout .manager-table-wrap table.manager-table--tanks th:first-child,
+.manager-layout .manager-table-wrap table.manager-table--tanks td:first-child {
+  width: 34px;
+  padding-left: 10px;
+  padding-right: 4px;
+}
+.manager-layout .manager-table--tanks td,
+.manager-layout .manager-table--tanks th {
+  vertical-align: middle;
+}
+.manager-layout .manager-table--tanks td {
+  height: 48px;
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.manager-layout .manager-table--tanks td.tank-actions-cell {
+  padding-left: 4px;
+  padding-right: 8px;
+}
+.manager-layout .manager-table--tanks .tank-actions {
+  gap: 4px;
+}
+.manager-layout .manager-table--tanks .tank-actions .btn-sm {
+  min-height: 34px;
+  padding: 0 10px;
+}
+.manager-layout .manager-table--tanks .tank-actions .tank-actions-more-btn {
+  min-width: 34px;
+  padding: 0 8px !important;
+}
+.manager-layout .manager-table--tanks td.tank-status-cell .badge {
+  padding: 5px 10px;
+  letter-spacing: 0.03em;
+}
+.manager-layout .manager-table--tanks th:nth-child(2),
+.manager-layout .manager-table--tanks td:nth-child(2) {
+  white-space: nowrap;
+}
+/* Production Status (col 6) and Dome (col 7) */
+.manager-layout .manager-table--tanks th:nth-child(6),
+.manager-layout .manager-table--tanks td:nth-child(6) {
+  width: 150px;
+  min-width: 140px;
+}
+.manager-layout .manager-table--tanks th.tank-ps-th {
+  white-space: normal;
+  line-height: 1.15;
+}
+.manager-layout .manager-table--tanks th:nth-child(7),
+.manager-layout .manager-table--tanks td:nth-child(7) {
+  min-width: 96px;
+  white-space: nowrap;
+}
+
+/* ---- Tank table: Department column ---- */
+.manager-tank-filter-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 14px;
+  align-items: end;
+}
+@media (max-width: 760px) {
+  .manager-tank-filter-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.tank-dept-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+}
+.tank-dept-line {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 5px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.tank-dept-name {
+  flex: 0 0 54px;
+  min-width: 54px;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+  color: #475569;
+}
+.tank-dept-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  white-space: nowrap;
+}
+.tank-dept-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.tank-dept-progress {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.tank-dept-bar {
+  flex: 0 0 48px;
+  width: 48px;
+  height: 5px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  overflow: hidden;
+}
+.tank-dept-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: #94a3b8;
+}
+.tank-dept-bar.is-working .tank-dept-bar-fill {
+  background: #22c55e;
+}
+.tank-dept-bar.is-completed .tank-dept-bar-fill {
+  background: #2563eb;
+}
+.tank-dept-bar.is-lunch .tank-dept-bar-fill {
+  background: #f59e0b;
+}
+.tank-dept-bar.is-downtime .tank-dept-bar-fill {
+  background: #ef4444;
+}
+.tank-dept-bar.is-paused .tank-dept-bar-fill {
+  background: #f97316;
+}
+.tank-dept-bar.is-end_shift .tank-dept-bar-fill {
+  background: #8b5cf6;
+}
+.tank-dept-count {
+  font-size: 10px;
+  font-weight: 700;
+  color: #64748b;
+}
+.tank-dept-badge.is-working {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #15803d;
+}
+.tank-dept-badge.is-waiting {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+.tank-dept-badge.is-lunch {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+.tank-dept-badge.is-downtime,
+.tank-dept-badge.is-failed {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #b91c1c;
+}
+.tank-dept-badge.is-end_shift {
+  background: #ede9fe;
+  border-color: #c4b5fd;
+  color: #6d28d9;
+}
+.tank-dept-badge.is-paused {
+  background: #ffedd5;
+  border-color: #fdba74;
+  color: #c2410c;
+}
+.tank-dept-badge.is-completed {
+  background: #dbeafe;
+  border-color: #93c5fd;
+  color: #1d4ed8;
+}
+.tank-dept-badge.is-rework,
+.tank-dept-badge.is-removed {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #64748b;
+}
+.tank-dept-badge.tank-ps-badge {
+  height: 22px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+.tank-dept-badge.is-ps-ready {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+.tank-dept-badge.is-ps-completed {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+}
+.manager-layout .manager-table--tanks td.tank-status-cell .badge {
+  white-space: nowrap;
+}
+.tank-dome-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+.tank-dome-none {
+  color: #94a3b8;
+  font-weight: 600;
+}
+.tank-dome-pending-row {
+  display: inline-flex;
+  flex-wrap: wrap; /* "+ Add Dome" itself never wraps; the whole button may drop under "Pending" on tight widths */
+  align-items: center;
+  gap: 2px 8px;
+  white-space: nowrap;
+}
+.tank-dome-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 800;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.tank-dome-state.is-pending {
+  color: #64748b;
+  font-weight: 700;
+}
+.tank-dome-state.is-installing {
+  color: #1d4ed8;
+}
+.tank-dome-state.is-override {
+  color: #92400e;
+}
+.tank-dome-state.is-installed {
+  color: #15803d;
+}
+.tank-dome-state.is-installed.is-partial {
+  font-weight: 700;
+}
+.tank-dome-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #dcfce7;
+  border: 1px solid #86efac;
+  color: #15803d;
+  font-size: 10px;
+  font-weight: 900;
+  line-height: 1;
+  flex: 0 0 auto;
+}
+.tank-dome-txt {
+  display: inline-block;
+  max-width: 104px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tank-dome-nums {
+  font-size: 11px;
+  font-weight: 700;
+  color: #64748b;
+  max-width: 104px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.manager-layout .btn.tank-add-dome-btn,
+.tank-add-dome-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  min-height: 0;
+  height: 24px;
+  padding: 0 10px;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid #2563eb;
+  background: #fff;
+  color: #2563eb;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  box-shadow: none;
+  cursor: pointer;
+}
+.manager-layout .btn.tank-add-dome-btn:hover,
+.tank-add-dome-btn:hover {
+  background: #eff6ff;
+  border-color: #1d4ed8;
+  color: #1d4ed8;
+  transform: none;
+}
+.tank-add-dome-btn:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+
+/* ---- Add Dome modal ---- */
+#addDomeBackdrop .modal {
+  width: min(460px, 100%);
+}
+#addDomeBackdrop .modal-head {
+  padding: 14px 20px;
+}
+#addDomeBackdrop .modal-body {
+  padding: 16px 20px 8px;
+  gap: 14px;
+}
+#addDomeBackdrop .add-dome-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #bfdbfe;
+  border-radius: 12px;
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-size: 14px;
+  font-weight: 800;
+}
+#addDomeBackdrop .add-dome-summary-label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #2563eb;
+}
+#addDomeBackdrop .field {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+#addDomeBackdrop .field label {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #64748b;
+}
+#addDomeBackdrop select,
+#addDomeBackdrop input[type='text'] {
+  width: 100%;
+  min-height: 42px;
+  border-radius: 10px;
+}
+#addDomeBackdrop .add-dome-note {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #64748b;
+  font-size: 12px;
+  line-height: 1.45;
+}
+#addDomeBackdrop .toastline:empty {
+  display: none;
+}
+#addDomeBackdrop .modal-footer {
+  justify-content: flex-start;
+  flex-direction: row-reverse;
+  padding: 12px 20px 16px;
+}
+#addDomeBackdrop .modal-footer .btn {
+  min-height: 40px;
+  min-width: 96px;
+}
+
 .tank-edit-modal-footer,
 .modal-footer {
   flex-shrink: 0;

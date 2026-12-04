@@ -5,7 +5,16 @@
  * and manager phase-session time edits.
  */
 
+const {
+  createFabWorkflowCompat,
+  isInternalFabTeamBarcode,
+  CARRY_OVER_SOURCE,
+  sessionWorkflowKind,
+  FAB_WORKFLOW,
+} = require('./fab-workflow-compat');
+
 function createTeamMembershipAndLabor(pool, helpers = {}) {
+  const fabCompat = createFabWorkflowCompat(pool);
   const {
     nowIso = () => new Date().toISOString(),
     sessionElapsedMs,
@@ -140,6 +149,35 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+        `fab_emp:${empId}`,
+      ]);
+      if (!isInternalFabTeamBarcode(destTeam.barcode)) {
+        await fabCompat.releaseCarryOverWorkers(client, { employeeIds: [empId] });
+        const fabBusy = await fabCompat.optionalQuery(
+          client,
+          `SELECT w.id, t.tank_number, w.piece_number
+           FROM fab_tank_workers w
+           JOIN tanks t ON t.id = w.tank_id
+           WHERE w.employee_id = $1 AND w.left_at IS NULL
+             AND NOT (w.session_id IS NULL AND w.assigned_by = $2)
+           LIMIT 1`,
+          [empId, CARRY_OVER_SOURCE]
+        );
+        if (fabBusy.ok && fabBusy.rows[0]) {
+          await client.query('ROLLBACK');
+          return {
+            ok: false,
+            status: 409,
+            body: {
+              ok: false,
+              error: 'employee_busy',
+              message: `${emp.name} is already assigned in Simplified Fabrication on tank ${fabBusy.rows[0].tank_number} piece ${fabBusy.rows[0].piece_number}. Release that assignment first.`,
+              employee_name: emp.name,
+            },
+          };
+        }
+      }
       await client.query(
         `UPDATE employee_team_memberships
          SET left_at = $1::timestamptz
@@ -540,6 +578,28 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
     const win = sessionWindowMs(sessionRow, closeMs);
     if (!win) return 0;
 
+    if (sessionWorkflowKind(sessionRow) === FAB_WORKFLOW.SIMPLIFIED && (await fabCompat.fabWorkersTableExists(pool))) {
+      const pieceNum = Number(sessionRow.piece_number) || 1;
+      const fw = await fabCompat.optionalQuery(
+        pool,
+        `SELECT assigned_at, left_at FROM fab_tank_workers
+         WHERE employee_id = $1 AND tank_id = $2 AND machine_id = $3 AND piece_number = $4`,
+        [id, Number(sessionRow.tank_id), Number(sessionRow.machine_id), pieceNum]
+      );
+      if (fw.ok && fw.rows.length) {
+        const intervals = [];
+        for (const w of fw.rows) {
+          const joinMs = toMs(w.assigned_at);
+          const leaveMs = w.left_at ? toMs(w.left_at) : closeMs;
+          if (joinMs == null || leaveMs == null) continue;
+          const start = Math.max(win.startMs, joinMs);
+          const end = Math.min(win.endMs, leaveMs);
+          if (end > start) intervals.push({ start, end });
+        }
+        return mergeIntervalsMs(intervals);
+      }
+    }
+
     const { rows: memberships } = await pool.query(
       `SELECT joined_at, left_at FROM employee_team_memberships
        WHERE employee_id = $1 AND team_id = $2`,
@@ -613,7 +673,7 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
   async function computeMembershipAwareTankLabor(tankId) {
     const tid = Number(tankId);
     const { rows: sessions } = await pool.query(
-      `SELECT ms.*, t.name AS team_name, m.name AS machine_name, tk.tank_number
+      `SELECT ms.*, t.name AS team_name, t.barcode AS team_barcode, m.name AS machine_name, tk.tank_number
        FROM machine_sessions ms
        JOIN teams t ON t.id = ms.team_id
        JOIN machines m ON m.id = ms.machine_id
@@ -623,10 +683,63 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
       [tid]
     );
 
+    // Optional table + recorded hourly_rate column checked once per call.
+    const fabTableOk = await fabCompat.fabWorkersTableExists(pool);
+    let fabRateColOk = false;
+    if (fabTableOk) {
+      const colRes = await fabCompat.optionalQuery(
+        pool,
+        `SELECT 1 FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'fab_tank_workers' AND column_name = 'hourly_rate'
+         LIMIT 1`,
+        []
+      );
+      fabRateColOk = Boolean(colRes.ok && colRes.rows[0]);
+    }
+
+    // Preload recorded session-time hourly rates from session_team_members (historical rates).
+    const stmRateMap = new Map();
+    const sessionIdsAll = [
+      ...new Set(sessions.map((s) => Number(s.id)).filter((n) => Number.isInteger(n) && n > 0)),
+    ];
+    if (sessionIdsAll.length) {
+      const stmRes = await fabCompat.optionalQuery(
+        pool,
+        `SELECT session_id, employee_id, hourly_rate
+         FROM session_team_members
+         WHERE session_id = ANY($1::bigint[]) AND employee_id IS NOT NULL AND hourly_rate IS NOT NULL`,
+        [sessionIdsAll]
+      );
+      if (stmRes.ok) {
+        for (const sr of stmRes.rows) {
+          stmRateMap.set(`${Number(sr.session_id)}:${Number(sr.employee_id)}`, Number(sr.hourly_rate));
+        }
+      }
+    }
+
     let totalRunningMs = 0;
     const byEmployee = new Map();
     const byPiece = new Map();
     const closeMs = Date.now();
+    // Per Fabrication workflow (phase vs simplified) accounting, for the Tank Report breakdown.
+    const KINDS = [FAB_WORKFLOW.PHASE, FAB_WORKFLOW.SIMPLIFIED];
+    const kindStats = {};
+    const kindEmployees = {};
+    for (const k of KINDS) {
+      kindStats[k] = {
+        session_count: 0,
+        running_ms: 0,
+        raw_ms: 0,
+        downtime_ms: 0,
+        overlap_ms: 0,
+        labor_ms: 0,
+        pieces: new Map(),
+      };
+      kindEmployees[k] = new Map();
+    }
+    // Productive windows already claimed per piece, to avoid double counting if the two
+    // workflows ever overlap on the same piece (guards prevent it going forward; history may not).
+    const pieceWindows = new Map();
 
     for (const row of sessions) {
       const code = String(row.activity_code || '').trim().toUpperCase();
@@ -638,6 +751,7 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
 
       let productiveMs =
         typeof sessionElapsedMs === 'function' ? sessionElapsedMs(row) : Math.max(0, endMs - startMs);
+      const rawSessionMs = productiveMs; // raw session duration (before downtime / overlap removal)
 
       // Subtract overlapping downtime intervals for this tank/piece during the session window.
       try {
@@ -660,25 +774,157 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
         /* downtime table may be missing */
       }
       productiveMs = Math.max(0, productiveMs);
-      totalRunningMs += productiveMs;
+      const downtimeRemovedMs = Math.max(0, rawSessionMs - productiveMs);
 
       const pieceKey = Number(row.piece_number) || 1;
+      const kind = sessionWorkflowKind(row);
+      let overlapRemovedMs = 0;
+
+      // No double counting across workflows: remove any part of this session's window that a
+      // session of the OTHER workflow already covered on the same piece.
+      {
+        const wins = pieceWindows.get(pieceKey) || [];
+        let crossOverlap = 0;
+        for (const w of wins) {
+          if (w.kind === kind) continue;
+          crossOverlap += overlapMs(startMs, endMs, w.start, w.end);
+        }
+        if (crossOverlap > 0) {
+          overlapRemovedMs = Math.min(productiveMs, crossOverlap);
+          productiveMs = Math.max(0, productiveMs - crossOverlap);
+        }
+        wins.push({ kind, start: startMs, end: endMs });
+        pieceWindows.set(pieceKey, wins);
+      }
+
+      totalRunningMs += productiveMs;
       if (!byPiece.has(pieceKey)) {
         byPiece.set(pieceKey, { piece_number: pieceKey, running_ms: 0, labor_ms: 0 });
       }
       byPiece.get(pieceKey).running_ms += productiveMs;
 
-      const { rows: memberships } = await pool.query(
-        `SELECT m.employee_id, m.team_id, m.joined_at, m.left_at, e.code AS employee_code, e.name AS employee_name
-         FROM employee_team_memberships m
-         JOIN employees e ON e.id = m.employee_id
-         WHERE m.team_id = $1
-           AND m.joined_at < $3::timestamptz
-           AND COALESCE(m.left_at, NOW()) > $2::timestamptz`,
-        [Number(row.team_id), row.started_at, sessionEndIso(row)]
-      );
+      const ks = kindStats[kind];
+      ks.session_count += 1;
+      ks.running_ms += productiveMs;
+      ks.raw_ms += rawSessionMs;
+      ks.downtime_ms += downtimeRemovedMs;
+      ks.overlap_ms += overlapRemovedMs;
+      if (!ks.pieces.has(pieceKey)) {
+        ks.pieces.set(pieceKey, {
+          piece_number: pieceKey,
+          running_ms: 0,
+          labor_ms: 0,
+          session_count: 0,
+          activities: new Map(),
+        });
+      }
+      const kp = ks.pieces.get(pieceKey);
+      kp.running_ms += productiveMs;
+      kp.session_count += 1;
+      {
+        const ac = String(row.activity_code || '').trim().toUpperCase() || 'UNKNOWN';
+        const prev = kp.activities.get(ac) || {
+          activity_code: ac,
+          activity_name: row.activity_name || ac,
+          running_ms: 0,
+          session_count: 0,
+        };
+        prev.running_ms += productiveMs;
+        prev.session_count += 1;
+        kp.activities.set(ac, prev);
+      }
 
-      for (const mem of memberships) {
+      // Accounting method per session:
+      //  - Simplified sessions (FAB_PRODUCTION, and Dome Install / Correction opened from a
+      //    Simplified kiosk under its internal team): the confirmed individual employees
+      //    (fab_tank_workers intervals). Fallback: internal-team membership, then the
+      //    session_team_members snapshot taken at START.
+      //  - Phase-Based sessions (every phase, Dome Install, Correction on a team kiosk): the
+      //    team's shift-membership windows. Never touched by fab_tank_workers.
+      let laborPeople = [];
+      let usedFabWorkers = false;
+      if (kind === FAB_WORKFLOW.SIMPLIFIED && fabTableOk) {
+        try {
+          const pieceNum = Number(row.piece_number) || 1;
+          const { rows: fabWorkers } = await pool.query(
+            `SELECT w.employee_id, w.assigned_at AS joined_at, w.left_at,
+                    w.session_id AS worker_session_id,
+                    ${fabRateColOk ? 'w.hourly_rate' : 'NULL::numeric'} AS hourly_rate,
+                    e.code AS employee_code, e.name AS employee_name
+             FROM fab_tank_workers w
+             JOIN employees e ON e.id = w.employee_id
+             WHERE w.tank_id = $1
+               AND w.machine_id = $2
+               AND w.piece_number = $3
+               AND w.assigned_at < $5::timestamptz
+               AND COALESCE(w.left_at, NOW()) > $4::timestamptz`,
+            [tid, Number(row.machine_id), pieceNum, row.started_at, sessionEndIso(row)]
+          );
+          if (fabWorkers.length) {
+            usedFabWorkers = true;
+            laborPeople = fabWorkers.map((w) => ({
+              employee_id: Number(w.employee_id),
+              joined_at: w.joined_at,
+              left_at: w.left_at,
+              worker_session_id: w.worker_session_id != null ? Number(w.worker_session_id) : null,
+              hourly_rate: w.hourly_rate != null ? Number(w.hourly_rate) : null,
+              employee_code: w.employee_code,
+              employee_name: w.employee_name,
+              team_id: Number(row.team_id),
+              team_name: 'Fabrication',
+            }));
+          }
+        } catch (_err) {
+          /* fab_tank_workers unreadable: fall back below */
+        }
+      }
+      if (!usedFabWorkers) {
+        const { rows: memberships } = await pool.query(
+          `SELECT m.employee_id, m.team_id, m.joined_at, m.left_at, e.code AS employee_code, e.name AS employee_name
+           FROM employee_team_memberships m
+           JOIN employees e ON e.id = m.employee_id
+           WHERE m.team_id = $1
+             AND m.joined_at < $3::timestamptz
+             AND COALESCE(m.left_at, NOW()) > $2::timestamptz`,
+          [Number(row.team_id), row.started_at, sessionEndIso(row)]
+        );
+        laborPeople = memberships.map((m) => ({
+          employee_id: Number(m.employee_id),
+          joined_at: m.joined_at,
+          left_at: m.left_at,
+          worker_session_id: null,
+          hourly_rate: null,
+          employee_code: m.employee_code,
+          employee_name: m.employee_name,
+          team_id: Number(m.team_id),
+          team_name: row.team_name,
+        }));
+      }
+      if (!laborPeople.length && kind === FAB_WORKFLOW.SIMPLIFIED) {
+        // Last resort for a Simplified session: the crew snapshot taken at START.
+        try {
+          const { rows: snap } = await pool.query(
+            `SELECT s.employee_id, s.employee_code, s.employee_name, s.hourly_rate
+             FROM session_team_members s WHERE s.session_id = $1 AND s.employee_id IS NOT NULL`,
+            [Number(row.id)]
+          );
+          laborPeople = snap.map((s) => ({
+            employee_id: Number(s.employee_id),
+            joined_at: row.started_at,
+            left_at: sessionEndIso(row),
+            worker_session_id: Number(row.id),
+            hourly_rate: s.hourly_rate != null ? Number(s.hourly_rate) : null,
+            employee_code: s.employee_code,
+            employee_name: s.employee_name,
+            team_id: Number(row.team_id),
+            team_name: 'Fabrication',
+          }));
+        } catch (_err) {
+          /* no snapshot available */
+        }
+      }
+
+      for (const mem of laborPeople) {
         const msJoin = toMs(mem.joined_at);
         const msLeave = toMs(mem.left_at || nowIso());
         if (msJoin == null || msLeave == null) continue;
@@ -691,17 +937,50 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
         const ov = laborEnd - laborStart;
         const pieceLaborMs = Math.round(productiveMs * (ov / windowMs));
         byPiece.get(pieceKey).labor_ms += pieceLaborMs;
+        ks.pieces.get(pieceKey).labor_ms += pieceLaborMs;
 
         const key = Number(mem.employee_id);
+        let recordedRate = null;
+        if (
+          mem.worker_session_id != null &&
+          Number(mem.worker_session_id) === Number(row.id) &&
+          mem.hourly_rate != null
+        ) {
+          recordedRate = Number(mem.hourly_rate);
+        } else if (stmRateMap.has(`${Number(row.id)}:${key}`)) {
+          recordedRate = stmRateMap.get(`${Number(row.id)}:${key}`);
+        } else if (mem.hourly_rate != null) {
+          recordedRate = Number(mem.hourly_rate);
+        }
+
+        {
+          // Per-workflow employee intervals (union per employee, per workflow).
+          const km = kindEmployees[kind];
+          if (!km.has(key)) {
+            km.set(key, {
+              employee_id: key,
+              employee_code: mem.employee_code,
+              employee_name: mem.employee_name,
+              intervals: [],
+              correctedItems: [],
+              pieces: new Map(),
+            });
+          }
+          const ke = km.get(key);
+          ke.intervals.push({ start: laborStart, end: laborEnd, session_id: Number(row.id), hourly_rate: recordedRate });
+          if (!ke.pieces.has(pieceKey)) ke.pieces.set(pieceKey, []);
+          ke.pieces.get(pieceKey).push({ start: laborStart, end: laborEnd, session_id: Number(row.id) });
+        }
         if (!byEmployee.has(key)) {
           byEmployee.set(key, {
             employee_id: key,
             employee_code: mem.employee_code,
             employee_name: mem.employee_name,
-            team_id: Number(row.team_id),
-            team_name: row.team_name,
+            team_id: Number(mem.team_id || row.team_id),
+            team_name: mem.team_name || row.team_name,
             intervals: [],
             correctedFlatMs: 0,
+            correctedItems: [],
             teamIntervals: new Map(),
             correctionKeys: [],
           });
@@ -714,8 +993,8 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
           laborStart,
           laborEnd,
         });
-        entry.intervals.push({ start: laborStart, end: laborEnd, session_id: Number(row.id) });
-        const tk = String(row.team_name || '');
+        entry.intervals.push({ start: laborStart, end: laborEnd, session_id: Number(row.id), hourly_rate: recordedRate });
+        const tk = String(mem.team_name || row.team_name || '');
         if (!entry.teamIntervals.has(tk)) entry.teamIntervals.set(tk, []);
         entry.teamIntervals.get(tk).push({ start: laborStart, end: laborEnd, session_id: Number(row.id) });
       }
@@ -731,18 +1010,26 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
       for (const e of byEmployee.values()) {
         const kept = [];
         let flat = 0;
+        const corrItems = [];
+        const seenCorr = new Set();
         for (const iv of e.intervals) {
           const corr = corrMap.get(
             correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, iv.session_id, e.employee_id)
           );
           if (corr) {
-            flat += Math.max(0, Number(corr.corrected_duration_ms) || 0);
+            if (!seenCorr.has(iv.session_id)) {
+              seenCorr.add(iv.session_id);
+              const dms = Math.max(0, Number(corr.corrected_duration_ms) || 0);
+              flat += dms;
+              corrItems.push({ duration_ms: dms, hourly_rate: iv.hourly_rate });
+            }
           } else {
             kept.push(iv);
           }
         }
         e.intervals = kept;
         e.correctedFlatMs = flat;
+        e.correctedItems = corrItems;
         // Team display intervals: drop corrected sessions from union; flat not shown per-team.
         for (const [tk, ivs] of e.teamIntervals.entries()) {
           e.teamIntervals.set(
@@ -756,14 +1043,132 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
           );
         }
       }
+      // Same manager corrections for the per-workflow breakdown (a correction belongs to one session).
+      for (const k of KINDS) {
+        for (const ke of kindEmployees[k].values()) {
+          const kept = [];
+          let flat = 0;
+          const corrItems = [];
+          const seenCorr = new Set();
+          for (const iv of ke.intervals) {
+            const corr = corrMap.get(
+              correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, iv.session_id, ke.employee_id)
+            );
+            if (corr) {
+              if (!seenCorr.has(iv.session_id)) {
+                seenCorr.add(iv.session_id);
+                const dms = Math.max(0, Number(corr.corrected_duration_ms) || 0);
+                flat += dms;
+                corrItems.push({ duration_ms: dms, hourly_rate: iv.hourly_rate });
+              }
+            } else {
+              kept.push(iv);
+            }
+          }
+          ke.intervals = kept;
+          ke.correctedFlatMs = flat;
+          ke.correctedItems = corrItems;
+          for (const [pn, ivs] of ke.pieces.entries()) {
+            ke.pieces.set(
+              pn,
+              ivs.filter(
+                (iv) =>
+                  !corrMap.get(correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, iv.session_id, ke.employee_id))
+              )
+            );
+          }
+        }
+      }
     } catch (_err) {
       /* corrections table may not exist yet */
     }
 
+    // Fallback employee hourly rates ONLY when a legacy historical interval has no recorded rate.
+    const liveRateByEmployee = new Map();
+    try {
+      const ids = [...new Set([...byEmployee.keys()].map(Number).filter((n) => Number.isInteger(n) && n > 0))];
+      if (ids.length) {
+        const { rows: rateRows } = await pool.query(
+          `SELECT id, COALESCE(hourly_rate, 0) AS hourly_rate FROM employees WHERE id = ANY($1::int[])`,
+          [ids]
+        );
+        for (const rr of rateRows) liveRateByEmployee.set(Number(rr.id), Number(rr.hourly_rate) || 0);
+      }
+    } catch (_err) {
+      /* rates optional */
+    }
+
+    const summarizeRateAndCost = (intervals, correctedItems, fallbackRate) => {
+      const fb = Number(fallbackRate) || 0;
+      const validIvs = (intervals || [])
+        .filter((iv) => iv && Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start)
+        .map((iv) => ({
+          start: iv.start,
+          end: iv.end,
+          session_id: Number(iv.session_id) || 0,
+          rate: iv.hourly_rate != null && Number.isFinite(Number(iv.hourly_rate)) ? Number(iv.hourly_rate) : fb,
+        }))
+        .sort((a, b) => a.start - b.start || a.session_id - b.session_id);
+      const validCorr = (correctedItems || []).map((c) => ({
+        duration_ms: Math.max(0, Number(c.duration_ms) || 0),
+        rate: c.hourly_rate != null && Number.isFinite(Number(c.hourly_rate)) ? Number(c.hourly_rate) : fb,
+      }));
+
+      let totalMs = 0;
+      let rawCost = 0;
+      const ratesUsed = new Set();
+
+      if (validIvs.length) {
+        const bounds = [];
+        for (const iv of validIvs) bounds.push(iv.start, iv.end);
+        bounds.sort((a, b) => a - b);
+        for (let i = 0; i < bounds.length - 1; i += 1) {
+          const t0 = bounds[i];
+          const t1 = bounds[i + 1];
+          if (t1 <= t0) continue;
+          let covering = null;
+          for (const iv of validIvs) {
+            if (iv.start <= t0 && iv.end >= t1) {
+              covering = iv;
+              break;
+            }
+          }
+          if (!covering) continue;
+          const spanMs = t1 - t0;
+          totalMs += spanMs;
+          rawCost += (spanMs / 3600000) * covering.rate;
+          ratesUsed.add(covering.rate);
+        }
+      }
+      for (const c of validCorr) {
+        totalMs += c.duration_ms;
+        if (c.duration_ms > 0) {
+          rawCost += (c.duration_ms / 3600000) * c.rate;
+          ratesUsed.add(c.rate);
+        }
+      }
+
+      const estimated_cost = Math.round(rawCost * 100) / 100;
+      let hourly_rate = fb;
+      if (ratesUsed.size === 1) {
+        hourly_rate = [...ratesUsed][0];
+      } else if (ratesUsed.size > 1 && totalMs > 0) {
+        hourly_rate = Math.round((rawCost / (totalMs / 3600000)) * 100) / 100;
+      }
+      return { totalMs, hourly_rate, estimated_cost };
+    };
+
     const member_breakdown = [...byEmployee.values()]
       .map((e) => {
-        const totalMs = mergeIntervalsMs(e.intervals) + (Number(e.correctedFlatMs) || 0);
+        const summary = summarizeRateAndCost(
+          e.intervals,
+          e.correctedItems,
+          liveRateByEmployee.get(Number(e.employee_id)) || 0
+        );
+        const totalMs = summary.totalMs;
         return {
+          hourly_rate: summary.hourly_rate,
+          estimated_cost: summary.estimated_cost,
           employee_id: e.employee_id,
           employee_code: e.employee_code,
           employee_name: e.employee_name,
@@ -779,7 +1184,113 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
 
     const totalLaborMs = member_breakdown.reduce((s, m) => s + (Number(m.total_ms) || 0), 0);
 
+    // ---- Fabrication workflow breakdown (Phase-Based / Simplified / Mixed) -------------------
+    const kindEmployeeRows = (kind) =>
+      [...kindEmployees[kind].values()]
+        .map((ke) => {
+          const summary = summarizeRateAndCost(
+            ke.intervals,
+            ke.correctedItems,
+            liveRateByEmployee.get(Number(ke.employee_id)) || 0
+          );
+          const totalMs = summary.totalMs;
+          return {
+            employee_id: ke.employee_id,
+            employee_code: ke.employee_code,
+            employee_name: ke.employee_name,
+            total_ms: totalMs,
+            total_display: formatXhYmFromMs(totalMs),
+            hourly_rate: summary.hourly_rate,
+            estimated_cost: summary.estimated_cost,
+            pieces: [...ke.pieces.entries()].map(([pn, ivs]) => ({
+              piece_number: pn,
+              total_ms: mergeIntervalsMs(ivs),
+            })),
+          };
+        })
+        .filter((r) => r.total_ms > 0)
+        .sort((a, b) => b.total_ms - a.total_ms);
+    const kindBlock = (kind) => {
+      const ks = kindStats[kind];
+      const employees = kindEmployeeRows(kind);
+      const laborMs = employees.reduce((s, e) => s + e.total_ms, 0);
+      const pieces = [...ks.pieces.values()]
+        .sort((a, b) => a.piece_number - b.piece_number)
+        .map((p) => ({
+          piece_number: p.piece_number,
+          session_count: p.session_count,
+          running_ms: p.running_ms,
+          running_display: formatXhYmFromMs(p.running_ms),
+          labor_ms: p.labor_ms,
+          labor_display: formatXhYmFromMs(p.labor_ms),
+          activities: [...p.activities.values()].map((a) => ({
+            ...a,
+            running_display: formatXhYmFromMs(a.running_ms),
+          })),
+          employees: employees
+            .map((e) => {
+              const pc = e.pieces.find((x) => x.piece_number === p.piece_number);
+              return pc && pc.total_ms > 0
+                ? {
+                    employee_id: e.employee_id,
+                    employee_name: e.employee_name,
+                    total_ms: pc.total_ms,
+                    total_display: formatXhYmFromMs(pc.total_ms),
+                  }
+                : null;
+            })
+            .filter(Boolean),
+        }));
+      return {
+        session_count: ks.session_count,
+        running_ms: ks.running_ms,
+        running_display: formatXhYmFromMs(ks.running_ms),
+        raw_session_ms: ks.raw_ms,
+        raw_session_display: formatXhYmFromMs(ks.raw_ms),
+        downtime_excluded_ms: ks.downtime_ms,
+        overlap_removed_ms: ks.overlap_ms,
+        labor_ms: laborMs,
+        labor_display: formatXhYmFromMs(laborMs),
+        estimated_cost: Math.round(employees.reduce((s, e) => s + (Number(e.estimated_cost) || 0), 0) * 100) / 100,
+        pieces,
+        employees: employees.map(({ pieces: _p, ...rest }) => rest),
+      };
+    };
+    const phaseBlock = kindBlock(FAB_WORKFLOW.PHASE);
+    const simplifiedBlock = kindBlock(FAB_WORKFLOW.SIMPLIFIED);
+    const hasPhase = phaseBlock.session_count > 0;
+    const hasSimplified = simplifiedBlock.session_count > 0;
+    const fab_workflow_breakdown = {
+      mode: hasPhase && hasSimplified ? 'mixed' : hasSimplified ? 'simplified' : hasPhase ? 'phase' : 'none',
+      phase: phaseBlock,
+      simplified: simplifiedBlock,
+      // Combined = the same numbers the Tank Report overview uses (no double counting).
+      // Raw session totals vs deduplicated Production Running Time.
+      reconciliation: {
+        raw_session_ms: phaseBlock.raw_session_ms + simplifiedBlock.raw_session_ms,
+        downtime_excluded_ms: phaseBlock.downtime_excluded_ms + simplifiedBlock.downtime_excluded_ms,
+        overlap_removed_ms: phaseBlock.overlap_removed_ms + simplifiedBlock.overlap_removed_ms,
+        production_running_ms: totalRunningMs,
+      },
+      combined: {
+        estimated_cost:
+          Math.round(member_breakdown.reduce((s, m) => s + (Number(m.estimated_cost) || 0), 0) * 100) / 100,
+        running_ms: totalRunningMs,
+        running_display: formatXhYmFromMs(totalRunningMs),
+        labor_ms: totalLaborMs,
+        labor_display: formatXhYmFromMs(totalLaborMs),
+      },
+    };
+    // Tag each combined employee with the workflows they worked in.
+    for (const m of member_breakdown) {
+      const wfs = [];
+      if (kindEmployees[FAB_WORKFLOW.PHASE].has(Number(m.employee_id))) wfs.push(FAB_WORKFLOW.PHASE);
+      if (kindEmployees[FAB_WORKFLOW.SIMPLIFIED].has(Number(m.employee_id))) wfs.push(FAB_WORKFLOW.SIMPLIFIED);
+      m.workflows = wfs;
+    }
+
     return {
+      fab_workflow_breakdown,
       total_running_ms: totalRunningMs,
       total_running_hours: roundHours2(totalRunningMs / 3600000),
       total_running_display: formatXhYmFromMs(totalRunningMs),

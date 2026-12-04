@@ -39,7 +39,8 @@
  *   SEND BACK TO FAB REWORK from testing_failed or qa_failed → existing rework_required FAB workflow
  *   RESTORE TO ASSEMBLY from any Testing / QA/QC status → ready_for_assembly (open attempts cancelled)
  *   FAB Tank Complete after rework_required → ready_for_testing (skip re-Assembly; requires_test stays true)
- *   Manager Complete Tank → archived (legacy ready_for_dome_install / dome_installed; dome gate/override)
+ *   Manager Complete Tank → archived when FAB, Assembly, required Testing and QA/QC records are
+ *     complete (legacy dome statuses accepted; a missing dome never blocks)
  *   START/STOP WORK manage stage labor only; Tank Duration freezes at Assembly FINISH
  *   Team assign does NOT start labor
  *   Same employee cannot have two open stage_labor_participants rows
@@ -47,6 +48,8 @@
  *   Testing never creates production labor
  *   testing_failed still blocks new Assembly confirms (FAILED / HOLD) until Retest or FAB Rework
  */
+
+const { evaluateCompletionReadiness } = require('./tank-departments');
 
 const ASSEMBLY_STATUSES = Object.freeze({
   READY_FOR_ASSEMBLY: 'ready_for_assembly',
@@ -3153,6 +3156,12 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
         [nextStatus, ts, tankId]
       );
 
+      // Full tank Finish only (partial team finish returns earlier). Close open
+      // employee-kiosk presence / worker rows so Restore can re-list the tank.
+      // Historical rows kept (left_at stamped; never DELETE).
+      await closeOpenAssemblyKioskPresenceForTank(client, tankId, ts);
+      await closeOpenAssemblyTankWorkersForTank(client, tankId, ts);
+
       const updated = await getTankById(tankId, client);
       const { rows: finishedRows } = await client.query(
         `SELECT COUNT(DISTINCT team_id)::int AS n
@@ -3572,10 +3581,11 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
 
   /**
    * Manager Dashboard "Complete Tank" — FINAL factory completion / ready to ship.
-   * Distinct from Winding kiosk Tank Complete (FAB → Assembly) and from FAB Dome Install
-   * (ready_for_dome_install → dome_installed). Allowed from ready_for_dome_install or
-   * dome_installed; Phase 3 may gate on an installed dome (or manager override).
-   * Sets completed_at + archived. Tank Duration stops here.
+   * Distinct from Winding kiosk Tank Complete (FAB → Assembly). Allowed whenever the actual
+   * FAB, Assembly, required Testing and QA/QC records are complete (evaluateCompletionReadiness).
+   * Dome Install is part of FAB and never gates completion; legacy ready_for_dome_install /
+   * dome_installed statuses are accepted but carry no weight. Completion timestamps already
+   * recorded are preserved (COALESCE). Sets completed_at + archived. Tank Duration stops here.
    */
   async function finalizeTankCompletion(tankId, opts = {}) {
     const tid = Number(tankId);
@@ -3584,6 +3594,7 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
     }
 
     return withTransaction(async (client) => {
+      await client.query(`SELECT id FROM tanks WHERE id = $1 FOR UPDATE`, [tid]);
       const tank = await getTankById(tid, client);
       if (!tank || tank.deleted_at) {
         return errResult(404, 'tank_not_found', 'Tank not found.');
@@ -3597,17 +3608,28 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
           message: 'Tank is already completed / archived.',
         });
       }
-      if (
-        status !== ASSEMBLY_STATUSES.READY_FOR_DOME_INSTALL &&
-        status !== ASSEMBLY_STATUSES.DOME_INSTALLED
-      ) {
+      // Readiness comes from the actual FAB / Assembly / Testing / QA records. Dome Install is part
+      // of FAB and is never a completion requirement; legacy dome statuses carry no weight.
+      const { rows: pieceCountRows } = await client.query(
+        `SELECT piece_count FROM tanks WHERE id = $1`,
+        [tid]
+      );
+      const { rows: pieceRows } = await client.query(
+        `SELECT piece_number, status FROM tank_pieces WHERE tank_id = $1`,
+        [tid]
+      );
+      const readiness = evaluateCompletionReadiness(
+        { ...tank, piece_count: pieceCountRows[0] ? pieceCountRows[0].piece_count : 1 },
+        pieceRows
+      );
+      if (!readiness.ready) {
         return errResult(
           409,
           'not_ready_for_final',
-          'Complete Tank is final factory completion. Tank must be Ready for Dome Install first.',
+          `Tank ${tank.tank_number} cannot be completed yet: ${readiness.blockers.map((b) => b.message).join(' ')}`,
           {
             tank_status: status,
-            required_status: ASSEMBLY_STATUSES.READY_FOR_DOME_INSTALL,
+            blockers: readiness.blockers,
           }
         );
       }
@@ -4249,6 +4271,45 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
   ]);
 
   /**
+   * Close open Assembly kiosk presence for a tank (employee Confirm path).
+   * Stamps left_at — does not delete history. No-op when none open.
+   * Call only when the tank is leaving Assembly as a whole (full Finish, Restore,
+   * Remove, or Return), never on a partial multi-team Finish.
+   */
+  async function closeOpenAssemblyKioskPresenceForTank(client, tankId, ts) {
+    const tid = Number(tankId);
+    if (!Number.isInteger(tid) || tid <= 0) return;
+    const at = ts || nowIso();
+    await client.query(
+      `UPDATE assembly_kiosk_tanks
+       SET left_at = $1::timestamptz,
+           lunch_paused_at = NULL,
+           updated_at = $1::timestamptz
+       WHERE tank_id = $2 AND left_at IS NULL`,
+      [at, tid]
+    );
+  }
+
+  /**
+   * Close open assembly_tank_workers for a tank when it is fully leaving Assembly
+   * (unassigned pool / finished). Preserves assignment history via left_at.
+   * Safe only when no active Assembly team remains on the tank.
+   */
+  async function closeOpenAssemblyTankWorkersForTank(client, tankId, ts) {
+    const tid = Number(tankId);
+    if (!Number.isInteger(tid) || tid <= 0) return;
+    const at = ts || nowIso();
+    await client.query(
+      `UPDATE assembly_tank_workers
+       SET left_at = $1::timestamptz,
+           status = 'left',
+           updated_at = $1::timestamptz
+       WHERE tank_id = $2 AND left_at IS NULL`,
+      [at, tid]
+    );
+  }
+
+  /**
    * mode 'assembly_finish': Assembly kiosk undo of an accidental FINISH — only before Testing / QA started.
    * mode 'downstream': Testing / QA/QC kiosk (or Manager) — any Testing or QA/QC status.
    * Both return the tank to ready_for_assembly (unassigned) so any Assembly team can CONFIRM it again.
@@ -4368,6 +4429,12 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
       if (!upd.rowCount) {
         return errResult(409, 'tank_status_changed', 'Tank status changed — refresh and try again.');
       }
+
+      // Tank is fully unassigned for re-Confirm. Close stale employee-kiosk presence
+      // and open worker rows so eligibility dropdown includes the tank again.
+      // Labor sessions / prior finish timestamps are not touched here.
+      await closeOpenAssemblyKioskPresenceForTank(client, tid, ts);
+      await closeOpenAssemblyTankWorkersForTank(client, tid, ts);
 
       let cancelledAttemptIds = [];
       if (downstream) {
@@ -4549,6 +4616,10 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
          WHERE id = $3`,
         [ASSEMBLY_STATUSES.REMOVED_FROM_ASSEMBLY, ts, tid]
       );
+      // Remove parks the whole tank (all active team links closed above). Close
+      // employee-kiosk presence / workers for this tank only — other tanks untouched.
+      await closeOpenAssemblyKioskPresenceForTank(client, tid, ts);
+      await closeOpenAssemblyTankWorkersForTank(client, tid, ts);
       try {
         await client.query(
           `UPDATE machines SET active_tank_id = NULL, updated_at = $1::timestamptz WHERE active_tank_id = $2`,
@@ -4652,6 +4723,10 @@ function createPhase2AssemblyTesting(pool, helpers = {}) {
       if (!upd.rowCount) {
         return errResult(409, 'not_removed', `Tank ${tank.tank_number} was already returned to Assembly.`);
       }
+      // Defense in depth: clear any leftover open presence/workers so Return
+      // lands the tank in the selection dropdown (same as a fresh FAB release).
+      await closeOpenAssemblyKioskPresenceForTank(client, tid, ts);
+      await closeOpenAssemblyTankWorkersForTank(client, tid, ts);
       const machineId =
         opts.machine_id != null ? Number(opts.machine_id) : opts.machineId != null ? Number(opts.machineId) : null;
       await client.query(

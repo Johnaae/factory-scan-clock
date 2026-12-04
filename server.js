@@ -5065,6 +5065,36 @@ const assemblyEmployees = createAssemblyEmployeeWorkflow(pool, {
   isEmployeeShopsReady: () => isEmployeeShopsReady(),
 });
 
+/** Fabrication simplified workflow — individual employees (no Team barcode / no phase picker). */
+const { createFabEmployees } = require('./scripts/phase1-fab-employees');
+const {
+  createFabWorkflowCompat,
+  parseFabWorkflow,
+  FAB_WORKFLOW,
+  FAB_WORKFLOW_LABEL,
+  isInternalFabTeamBarcode: isInternalFabTeamBarcodeCompat,
+} = require('./scripts/fab-workflow-compat');
+const fabCompat = createFabWorkflowCompat(pool);
+const {
+  createFabWorkflowAdmin,
+  isWorkflowSelectorEnabled: isFabWorkflowSelectorEnabled,
+  getDefaultFabWorkflow,
+} = require('./scripts/fab-workflow-admin');
+const fabWorkflowAdmin = createFabWorkflowAdmin(pool);
+const fabEmployees = createFabEmployees(pool, {
+  normalizeTankNumber,
+  getOpenSessionsForMachine: (...args) => phase1.getOpenSessionsForMachine(...args),
+  mapSession: (...args) => phase1.mapSession(...args),
+  snapshotSessionTeamMembers: (...args) => phase1.snapshotSessionTeamMembers(...args),
+  startSessionCore: (...args) => phase1.startSession(...args),
+  ensurePersistentReworkStatus: (...args) => phase1.ensurePersistentReworkStatus(...args),
+  validateTankExists,
+  ensureTankPieces: (...args) => phase1.ensureTankPieces(...args),
+  resolvePieceForTank: (...args) => phase1.resolvePieceForTank(...args),
+  normalizeTankStatus,
+  setMachineActiveTank: (...args) => phase1.setMachineActiveTank(...args),
+});
+
 /** Manager-only Assembly Duration correction (start time). Never touches labor hours. */
 const { createAssemblyDurationCorrection } = require('./scripts/assembly-duration-correction');
 const assemblyDurationCorrection = createAssemblyDurationCorrection(pool, { nowIso });
@@ -5078,6 +5108,8 @@ const { createPhase3EmployeeClaim } = require('./scripts/phase3-employee-claim')
 const phase3Claim = createPhase3EmployeeClaim(pool, { nowIso, phase2 });
 
 /** Phase 3 Bulkhead Shop (Dome kiosk) + Bulkhead Inventory — create before Dome so Lunch/Resume/End Shift can hook in. */
+const { createTankDepartments } = require('./scripts/tank-departments');
+const tankDepartments = createTankDepartments(pool);
 const { createPhase3Bulkhead } = require('./scripts/phase3-bulkhead');
 const phase3Bulkhead = createPhase3Bulkhead(pool, {
   nowIso,
@@ -5603,18 +5635,41 @@ async function handleWindingScanAction(machine, body) {
   let parsed = phase1.parseScan(barcode);
   // Custom team barcodes (e.g. 10-WATER) do not use the TEAM- prefix. After reserved
   // scan types, look up the live teams.barcode so Manager edits are recognized immediately.
+  // Bare tank numbers (typed in Manual entry) are also accepted when they match a tank.
   if (parsed.type === 'unknown') {
     const teamByBarcode = await phase1.getTeamByBarcode(barcode);
     if (teamByBarcode && Number(teamByBarcode.active)) {
       parsed = { type: 'team', value: phase1.normalizeTeamBarcode(barcode) };
+    } else {
+      const tankHit = await validateTankExists(barcode);
+      if (tankHit && !isTankDeleted(tankHit)) {
+        parsed = { type: 'tank', value: normalizeTankNumber(barcode) };
+      }
     }
   }
   const openRows = await phase1.getOpenSessionsForMachine(machine.id);
   const session = await resolveWindingFocusedSession(machine, pending, openRows);
-  const assignment = await phase1.getMachineAssignment(machine.id);
+  let assignment = await phase1.getMachineAssignment(machine.id);
+  const fabSimplified = await fabEmployees.machineIsFabSimplified(machine.id);
+  // Simplified FAB: do NOT force team assignment on every scan. Tank entry works
+  // without a team barcode. Internal team is assigned only at Confirm/START / Dome helpers.
 
-  // Global Winder/team actions (apply to ALL open tanks — not just selected).
+  // Break / Lunch: legacy = all open tanks on this Winder.
+  // Simplified FAB cards: scope to the selected tank + piece only.
   if (parsed.type === 'pause') {
+    if (fabSimplified && (pending.tank || body.tank_id != null) && pending.piece != null) {
+      const result = await phase1.pauseSelectedSession(machine, parsed.value, {
+        tank_number: pending.tank || body.tank_number || null,
+        tank_id: body.tank_id != null ? Number(body.tank_id) : null,
+        piece_number: Number(pending.piece),
+      });
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        status: 200,
+        body: { ok: true, fab_simplified: true, ...result.body, assignment },
+      };
+    }
     const result = await phase1.pauseSession(machine, parsed.value, {});
     if (!result.ok) return result;
     return { ok: true, status: 200, body: { ok: true, ...result.body, assignment } };
@@ -5635,6 +5690,39 @@ async function handleWindingScanAction(machine, body) {
   }
 
   if (parsed.type === 'end_shift') {
+    // Simplified FAB: End Shift is per production card (tank + piece), never machine-wide.
+    if (fabSimplified) {
+      const pieceNum =
+        pending.piece != null
+          ? Number(pending.piece)
+          : body.piece_number != null
+            ? Number(body.piece_number)
+            : null;
+      const tankId = body.tank_id != null ? Number(body.tank_id) : null;
+      const tankNumber = pending.tank || body.tank_number || null;
+      if ((!tankId && !tankNumber) || pieceNum == null) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'need_card',
+            message: 'End Shift from the production card (tank + piece).',
+          },
+        };
+      }
+      const result = await fabEmployees.endShiftForCard(machine, {
+        tankId,
+        tankNumber,
+        pieceNumber: pieceNum,
+      });
+      if (!result.ok) return result;
+      Object.assign(
+        result.body,
+        await mapOpenSessionsPayload(machine.id, result.body.tank_id || machine.active_tank_id)
+      );
+      return { ok: true, status: 200, body: result.body };
+    }
     const result = await phase1.endShiftSession(machine, {});
     if (!result.ok) return result;
     return { ok: true, status: 200, body: { ok: true, ...result.body } };
@@ -5666,9 +5754,27 @@ async function handleWindingScanAction(machine, body) {
 
   // Team scan: assign the team to this machine for the day.
   if (parsed.type === 'team') {
+    if (fabSimplified) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          error: 'fab_simplified_no_team',
+          message: 'This machine uses individual employees. Confirm employees, then press START.',
+        },
+      };
+    }
     const team = await phase1.getTeamByBarcode(parsed.value);
     if (!team || !Number(team.active)) {
       return { ok: false, status: 404, body: { ok: false, error: 'unknown_team', message: 'Unknown team barcode.' } };
+    }
+    if (fabEmployees.isInternalFabTeamBarcode(team.barcode)) {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, error: 'internal_team', message: 'That team cannot be selected manually.' },
+      };
     }
     const newAssignment = await phase1.assignTeamToMachine(machine.id, team);
     return {
@@ -5679,6 +5785,7 @@ async function handleWindingScanAction(machine, body) {
   }
 
   // Resume: selected Downtime tank only, OR all Break/Lunch on Winder, OR all End Shift WIP.
+  // Simplified FAB: always resume the selected card only (never the whole kiosk).
   // QA/QC uses Resolve QA/QC (not normal Resume).
   if (parsed.type === 'resume') {
     const selected =
@@ -5690,7 +5797,13 @@ async function handleWindingScanAction(machine, body) {
             if (pending.piece != null) return Number(r.piece_number || 1) === Number(pending.piece);
             return true;
           })
-        : null) || session;
+        : body.tank_id != null && pending.piece != null
+          ? openRows.find(
+              (r) =>
+                Number(r.tank_id) === Number(body.tank_id) &&
+                Number(r.piece_number || 1) === Number(pending.piece)
+            )
+          : null) || session;
 
     if (
       selected &&
@@ -5705,6 +5818,26 @@ async function handleWindingScanAction(machine, body) {
           error: 'use_resolve_qa_qc',
           message: 'This piece is on QA/QC. Scan QA_QC_RESOLVE or tap Resolve QA/QC.',
         },
+      };
+    }
+
+    if (
+      fabSimplified &&
+      selected &&
+      selected.status === 'stopped' &&
+      (phase1.isDowntimeStopReason(selected.stop_reason) ||
+        phase1.isWinderResumableStopReason(selected.stop_reason))
+    ) {
+      const result = await phase1.resumeSelectedSession(machine, {
+        tank_id: Number(selected.tank_id),
+        piece_number:
+          pending.piece != null ? Number(pending.piece) : Number(selected.piece_number) || 1,
+      });
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        status: 200,
+        body: { ok: true, fab_simplified: true, card_scoped: true, ...result.body, assignment },
       };
     }
 
@@ -5729,6 +5862,10 @@ async function handleWindingScanAction(machine, body) {
       const result = await phase1.resumeSession(machine, {});
       if (!result.ok) return result;
       return { ok: true, status: 200, body: { ok: true, ...result.body, assignment } };
+    }
+    if (!assignment && fabSimplified) {
+      const internal = await fabEmployees.ensureInternalFabTeam(machine);
+      assignment = await phase1.assignTeamToMachine(machine.id, internal);
     }
     if (!assignment) {
       return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
@@ -5793,9 +5930,12 @@ async function handleWindingScanAction(machine, body) {
     return { ok: true, status: 200, body: { ok: true, ...result.body, assignment, pending: { tank: null } } };
   }
 
-  // All tank/phase scans require a team assignment.
+  // Legacy: tank/phase require a day team assignment.
+  // Simplified FAB: tank entry does NOT require a team barcode / assignment.
   if ((parsed.type === 'tank' || parsed.type === 'phase') && !assignment) {
-    return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
+    if (!(fabSimplified && parsed.type === 'tank')) {
+      return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
+    }
   }
 
   if (parsed.type === 'tank') {
@@ -5902,7 +6042,8 @@ async function handleWindingScanAction(machine, body) {
 
   if (parsed.type === 'piece') {
     const pieceNum = Number(parsed.value);
-    if (!assignment) {
+    // Simplified FAB: piece selection after tank does not require a team barcode.
+    if (!assignment && !fabSimplified) {
       return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
     }
     let tankRow = null;
@@ -5953,6 +6094,22 @@ async function handleWindingScanAction(machine, body) {
         },
       };
     }
+    // Cross-workflow: employees already assigned (not just running) on another Fabrication machine.
+    {
+      const staged = await fabCompat.findActiveWorkersOnPiece(pool, tankRow.id, pieceNum, machine.id);
+      if (staged) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'piece_in_use',
+            message: `Piece ${pieceNum} is currently assigned to employees on ${staged.machine_name || 'another Fabrication machine'}.`,
+            conflicting_machine: staged.machine_name,
+          },
+        };
+      }
+    }
     pending.tank = tankRow.tank_number;
     pending.piece = pieceNum;
     await pool.query(`UPDATE tanks SET current_piece_number = $1, updated_at = NOW() WHERE id = $2`, [
@@ -5977,15 +6134,31 @@ async function handleWindingScanAction(machine, body) {
         open_sessions: await Promise.all(openRows.map((r) => phase1.mapSession(r))),
         ...(domeInstallMode ? { dome_install_mode: true, tank_id: Number(tankRow.id) } : {}),
         message: existingOnMachine
-          ? `Piece ${pieceNum} selected — ${existingOnMachine.activity_name || existingOnMachine.activity_code} in progress. Scan a phase to change.`
+          ? fabSimplified
+            ? `Piece ${pieceNum} selected — Fabrication already in progress on this piece.`
+            : `Piece ${pieceNum} selected — ${existingOnMachine.activity_name || existingOnMachine.activity_code} in progress. Scan a phase to change.`
           : domeInstallMode
             ? `Piece ${pieceNum} selected. Tap Dome Install.`
-            : `Piece ${pieceNum} selected. Scan a phase to begin.`,
+            : fabSimplified
+              ? `Piece ${pieceNum} selected. Add employees, then Confirm.`
+              : `Piece ${pieceNum} selected. Scan a phase to begin.`,
       },
     };
   }
 
   if (parsed.type === 'employee_out') {
+    if (fabSimplified) {
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          ok: true,
+          action: 'employee_out_prompt',
+          fab_simplified: true,
+          message: 'Select an active employee to mark out.',
+        },
+      };
+    }
     if (!assignment) {
       return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
     }
@@ -6029,6 +6202,36 @@ async function handleWindingScanAction(machine, body) {
     const ph = phase1.resolvePhase(parsed.value);
     if (!ph) {
       return { ok: false, status: 400, body: { ok: false, error: 'validation', message: 'Unknown phase barcode.' } };
+    }
+    if (fabSimplified) {
+      const allowed =
+        ph.code === 'FAB_PRODUCTION' ||
+        ph.code === 'CORRECTIONS' ||
+        ph.code === 'DOME_INSTALL' ||
+        ph.completes ||
+        ph.piece_complete;
+      if (!allowed) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'fab_simplified_no_phase',
+            message: 'Phases are removed on this machine. Use START for Fabrication Production, or Correction / Dome Install / Complete.',
+          },
+        };
+      }
+      if (ph.code === 'FAB_PRODUCTION') {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'use_fab_start',
+            message: 'Confirm employees, then press START to begin Fabrication Production.',
+          },
+        };
+      }
     }
     // Piece Complete / Tank Complete / Part Complete
     const focusedSession = await resolvePhaseTargetSession(machine, pending, openRows);
@@ -6252,6 +6455,35 @@ async function handleWindingScanAction(machine, body) {
 
   const employee = await lookupActiveEmployeeByScan(barcode);
   if (employee) {
+    if (fabSimplified) {
+      if (!pending.tank || pending.piece == null) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'need_tank_piece',
+            message: 'Select tank and piece before adding employees.',
+          },
+        };
+      }
+      // Badge scan adds to pending employee selection (Confirm still required).
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          ok: true,
+          action: 'fab_employee_scanned',
+          fab_simplified: true,
+          employee: {
+            id: Number(employee.id),
+            code: employee.code,
+            name: employee.name,
+          },
+          message: `${employee.name} added. Confirm employees when ready.`,
+        },
+      };
+    }
     if (!assignment) {
       return {
         ok: false,
@@ -6411,7 +6643,19 @@ app.get('/api/kiosk/winding/config', async (req, res) => {
       }
     }
     const assignment = await phase1.getMachineAssignment(machine.id);
-    const { rows: teams } = await pool.query(`SELECT id, name, barcode FROM teams WHERE active = 1 ORDER BY name ASC`);
+    const fabSimplified = await fabEmployees.machineIsFabSimplified(machine.id);
+    const { rows: teamsRaw } = await pool.query(
+      `SELECT id, name, barcode FROM teams WHERE active = 1 ORDER BY name ASC`
+    );
+    const teams = teamsRaw.filter((t) => !fabEmployees.isInternalFabTeamBarcode(t.barcode));
+    let fab_shop_employees = [];
+    let fab_confirmed = null;
+    let fab_production_cards = [];
+    if (fabSimplified) {
+      fab_shop_employees = await fabEmployees.listFabricationShopEmployees();
+      fab_confirmed = await fabEmployees.getConfirmedState(machine);
+      fab_production_cards = await fabEmployees.listProductionCards(machine);
+    }
     let open_qa_qc = null;
     if (mappedSession && mappedSession.tank_id) {
       try {
@@ -6437,12 +6681,26 @@ app.get('/api/kiosk/winding/config', async (req, res) => {
       session_id: s.id,
     }));
     const productionCounts = phase1.countActiveProduction(open_sessions);
+    const phasesForKiosk = fabSimplified
+      ? WINDING_PHASES.filter(
+          (p) =>
+            p.code === 'FAB_PRODUCTION' ||
+            p.code === 'CORRECTIONS' ||
+            p.code === 'DOME_INSTALL' ||
+            p.completes ||
+            p.piece_complete
+        )
+      : WINDING_PHASES.filter((p) => p.code !== 'FAB_PRODUCTION');
     return res.json({
       ok: true,
       workflow: 'winding_production',
       machine: mapWindingMachineResponse(machine),
+      fab_simplified: fabSimplified,
+      fab_shop_employees,
+      fab_confirmed,
+      fab_production_cards,
       teams,
-      phases: WINDING_PHASES,
+      phases: phasesForKiosk,
       alerts: ALERT_TYPES,
       pause_actions: [PAUSE_REASONS.BREAK, PAUSE_REASONS.LUNCH],
       downtime_action: PAUSE_REASONS.DOWNTIME,
@@ -6451,7 +6709,8 @@ app.get('/api/kiosk/winding/config', async (req, res) => {
       resume_barcode: 'RESUME',
       qa_qc_resolve_barcode: 'QA_QC_RESOLVE',
       employee_out_barcode: 'EMPLOYEE_OUT',
-      assignment,
+      // Simplified FAB never surfaces team assignment in the kiosk UI.
+      assignment: fabSimplified ? null : assignment,
       session: mappedSession,
       open_sessions,
       tank_open_sessions,
@@ -6491,6 +6750,97 @@ app.get('/api/kiosk/winding/domes/available', async (req, res) => {
   }
 });
 
+/** Simplified FAB: confirm employees (does NOT start labor). */
+app.post('/api/kiosk/winding/fab/confirm', async (req, res) => {
+  try {
+    const machine = await windingMachineFromRequest(req);
+    if (!machine || !Number(machine.active)) {
+      return res.status(403).json({ ok: false, error: 'forbidden', message: 'Open a machine kiosk URL to use this screen.' });
+    }
+    if (rejectWrongKioskWorkflow(res, machine, 'winding')) return;
+    const body = req.body || {};
+    const result = await fabEmployees.confirmEmployees(machine, {
+      tankNumber: body.tank_number,
+      pieceNumber: body.piece_number,
+      employeeIds: body.employee_ids || body.employees,
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body);
+    // Assign internal team for the day so Dome Install / legacy helpers that need assignment work.
+    const team = await fabEmployees.ensureInternalFabTeam(machine);
+    await phase1.assignTeamToMachine(machine.id, team);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[winding fab confirm]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not confirm employees.' });
+  }
+});
+
+app.post('/api/kiosk/winding/fab/start', async (req, res) => {
+  try {
+    const machine = await windingMachineFromRequest(req);
+    if (!machine || !Number(machine.active)) {
+      return res.status(403).json({ ok: false, error: 'forbidden', message: 'Open a machine kiosk URL to use this screen.' });
+    }
+    if (rejectWrongKioskWorkflow(res, machine, 'winding')) return;
+    const body = req.body || {};
+    const result = await fabEmployees.startConfirmedProduction(machine, {
+      tankNumber: body.tank_number,
+      pieceNumber: body.piece_number,
+      notes: body.notes || null,
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body);
+    const team = await fabEmployees.ensureInternalFabTeam(machine);
+    await phase1.assignTeamToMachine(machine.id, team);
+    Object.assign(result.body, await mapOpenSessionsPayload(machine.id, result.body.session && result.body.session.tank_id));
+    return res.status(result.status || 200).json(result.body);
+  } catch (err) {
+    console.error('[winding fab start]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not start Fabrication production.' });
+  }
+});
+
+app.post('/api/kiosk/winding/fab/employees/add', async (req, res) => {
+  try {
+    const machine = await windingMachineFromRequest(req);
+    if (!machine || !Number(machine.active)) {
+      return res.status(403).json({ ok: false, error: 'forbidden', message: 'Open a machine kiosk URL to use this screen.' });
+    }
+    if (rejectWrongKioskWorkflow(res, machine, 'winding')) return;
+    const body = req.body || {};
+    const result = await fabEmployees.addEmployee(machine, {
+      tankId: body.tank_id,
+      pieceNumber: body.piece_number,
+      employeeId: body.employee_id,
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[winding fab add employee]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not add employee.' });
+  }
+});
+
+app.post('/api/kiosk/winding/fab/employees/remove', async (req, res) => {
+  try {
+    const machine = await windingMachineFromRequest(req);
+    if (!machine || !Number(machine.active)) {
+      return res.status(403).json({ ok: false, error: 'forbidden', message: 'Open a machine kiosk URL to use this screen.' });
+    }
+    if (rejectWrongKioskWorkflow(res, machine, 'winding')) return;
+    const body = req.body || {};
+    const result = await fabEmployees.removeEmployee(machine, {
+      tankId: body.tank_id,
+      pieceNumber: body.piece_number,
+      employeeId: body.employee_id,
+    });
+    if (!result.ok) return res.status(result.status || 400).json(result.body);
+    return res.json(result.body);
+  } catch (err) {
+    console.error('[winding fab remove employee]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not remove employee.' });
+  }
+});
+
 app.get('/api/kiosk/winding/shift-employees', async (req, res) => {
   try {
     const machine = await windingMachineFromRequest(req);
@@ -6498,6 +6848,35 @@ app.get('/api/kiosk/winding/shift-employees', async (req, res) => {
       return res.status(403).json({ ok: false, error: 'forbidden', message: 'Open a machine kiosk URL to use this screen.' });
     }
     if (rejectWrongKioskWorkflow(res, machine, 'winding')) return;
+    if (await fabEmployees.machineIsFabSimplified(machine.id)) {
+      const qTankId = req.query.tank_id != null ? Number(req.query.tank_id) : null;
+      const qPiece = req.query.piece_number != null ? Number(req.query.piece_number) : null;
+      let employees = [];
+      if (Number.isInteger(qTankId) && qTankId > 0 && Number.isInteger(qPiece) && qPiece > 0) {
+        const workers = await fabEmployees.loadOpenWorkers(qTankId, qPiece, machine.id);
+        employees = (workers || []).map((e) => ({
+          id: e.employee_id,
+          code: e.code,
+          name: e.name,
+        }));
+      } else {
+        const state = await fabEmployees.getConfirmedState(machine);
+        employees = (state.employees || []).map((e) => ({
+          id: e.employee_id,
+          code: e.code,
+          name: e.name,
+        }));
+      }
+      return res.json({
+        ok: true,
+        fab_simplified: true,
+        assignment: null,
+        team: { id: null, name: 'Fabrication' },
+        tank_id: Number.isInteger(qTankId) ? qTankId : null,
+        piece_number: Number.isInteger(qPiece) ? qPiece : null,
+        employees,
+      });
+    }
     const assignment = await phase1.getMachineAssignment(machine.id);
     if (!assignment) {
       return res.status(409).json({ ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE });
@@ -6522,13 +6901,36 @@ app.post('/api/kiosk/winding/employee-out', async (req, res) => {
       return res.status(403).json({ ok: false, error: 'forbidden', message: 'Open a machine kiosk URL to use this screen.' });
     }
     if (rejectWrongKioskWorkflow(res, machine, 'winding')) return;
-    const assignment = await phase1.getMachineAssignment(machine.id);
-    if (!assignment) {
-      return res.status(409).json({ ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE });
-    }
     const employeeId = Number(req.body && req.body.employee_id);
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
       return res.status(400).json({ ok: false, error: 'validation', message: 'employee_id required.' });
+    }
+    if (await fabEmployees.machineIsFabSimplified(machine.id)) {
+      const bodyTankId = req.body && req.body.tank_id != null ? Number(req.body.tank_id) : null;
+      const bodyPiece = req.body && req.body.piece_number != null ? Number(req.body.piece_number) : null;
+      const state = await fabEmployees.getConfirmedState(machine);
+      const tankId =
+        Number.isInteger(bodyTankId) && bodyTankId > 0 ? bodyTankId : state.tank_id;
+      const pieceNumber =
+        Number.isInteger(bodyPiece) && bodyPiece > 0 ? bodyPiece : state.piece_number;
+      if (!tankId || pieceNumber == null) {
+        return res.status(409).json({
+          ok: false,
+          error: 'no_assignment',
+          message: 'No confirmed Fabrication employees on this card.',
+        });
+      }
+      const result = await fabEmployees.removeEmployee(machine, {
+        tankId,
+        pieceNumber,
+        employeeId,
+      });
+      if (!result.ok) return res.status(result.status || 400).json(result.body);
+      return res.json({ ok: true, fab_simplified: true, card_scoped: true, ...result.body });
+    }
+    const assignment = await phase1.getMachineAssignment(machine.id);
+    if (!assignment) {
+      return res.status(409).json({ ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE });
     }
     const onShift = await phase1.listOpenShiftEmployeesForTeam(assignment.team_id);
     if (!onShift.some((e) => Number(e.id) === employeeId)) {
@@ -6565,14 +6967,30 @@ app.post('/api/kiosk/winding/action', async (req, res) => {
     if (action === 'scan') {
       result = await handleWindingScanAction(machine, body);
     } else if (action === 'start') {
-      result = await phase1.startSession(machine, {
-        teamBarcode: body.team_barcode,
-        tankNumber: body.tank_number,
-        phaseRaw: body.phase,
-        pieceNumber: body.piece_number != null ? Number(body.piece_number) : null,
-      });
+      if (await fabEmployees.machineIsFabSimplified(machine.id)) {
+        result = await fabEmployees.startConfirmedProduction(machine, {
+          tankNumber: body.tank_number,
+          pieceNumber: body.piece_number != null ? Number(body.piece_number) : null,
+          notes: body.notes || null,
+        });
+        if (result.ok) {
+          const team = await fabEmployees.ensureInternalFabTeam(machine);
+          await phase1.assignTeamToMachine(machine.id, team);
+        }
+      } else {
+        result = await phase1.startSession(machine, {
+          teamBarcode: body.team_barcode,
+          tankNumber: body.tank_number,
+          phaseRaw: body.phase,
+          pieceNumber: body.piece_number != null ? Number(body.piece_number) : null,
+        });
+      }
     } else if (action === 'dome_install_start') {
-      const assignment = await phase1.getMachineAssignment(machine.id);
+      let assignment = await phase1.getMachineAssignment(machine.id);
+      if (!assignment && (await fabEmployees.machineIsFabSimplified(machine.id))) {
+        const team = await fabEmployees.ensureInternalFabTeam(machine);
+        assignment = await phase1.assignTeamToMachine(machine.id, team);
+      }
       result = await phase3.startInstall(machine, assignment, body);
       if (result.ok) {
         Object.assign(result.body, await mapOpenSessionsPayload(machine.id, result.body.tank_id), { assignment });
@@ -6625,6 +7043,23 @@ app.post('/api/kiosk/winding/action', async (req, res) => {
         message: 'Dome Install in progress. Tap Finish Install or Cancel Install.',
       });
     } else if (action === 'change_phase') {
+      if (await fabEmployees.machineIsFabSimplified(machine.id)) {
+        const ph = phase1.resolvePhase(body.phase);
+        const allowed =
+          ph &&
+          (ph.code === 'CORRECTIONS' ||
+            ph.code === 'DOME_INSTALL' ||
+            ph.code === 'FAB_PRODUCTION' ||
+            ph.completes ||
+            ph.piece_complete);
+        if (!allowed) {
+          return res.status(409).json({
+            ok: false,
+            error: 'fab_simplified_no_phase',
+            message: 'Change Phase is not available on this machine. Use Correction, Dome Install, or Complete.',
+          });
+        }
+      }
       const confirmer = confirmerFromBody(body);
       result = await phase1.changePhase(machine, body.phase, {
         notes: body.notes || body.correction_note || null,
@@ -7767,6 +8202,44 @@ app.post(
   )
 );
 
+/** Manager-only manual Dome Install (Tank Manager Dashboard "+ Add Dome"). QA/QC logins are excluded. */
+function domeManagerOnlyRoute(label, handler) {
+  return async (req, res) => {
+    const auth = currentManagerFromSession(req);
+    if (!auth) {
+      return res.status(401).json({ ok: false, error: 'not_authenticated', message: 'Manager login required.' });
+    }
+    if (!isRoleAllowed(auth.role, [ROLE.MANAGER])) {
+      return res.status(403).json({ ok: false, error: 'forbidden', message: 'Managers only.' });
+    }
+    try {
+      const result = await handler(req, auth);
+      return res.status(result.status || (result.ok ? 200 : 400)).json(result.body);
+    } catch (err) {
+      console.error(`[manager tank dome ${label}]`, err);
+      return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not process dome request.' });
+    }
+  };
+}
+app.get(
+  '/api/manager/tanks/:id/dome-install-options',
+  domeManagerOnlyRoute('options', (req) => phase3.managerDomeInstallOptions(req.params.id))
+);
+app.post(
+  '/api/manager/tanks/:id/install-dome',
+  domeManagerOnlyRoute('install', (req, auth) =>
+    phase3.managerInstallDome(
+      {
+        tank_id: req.params.id,
+        dome_id: (req.body || {}).dome_id,
+        piece_number: (req.body || {}).piece_number,
+        note: (req.body || {}).note,
+      },
+      auth.username || 'manager'
+    )
+  )
+);
+
 function bulkheadManagerRoute(label, handler) {
   return async (req, res) => {
     const auth = currentManagerFromSession(req);
@@ -8521,7 +8994,9 @@ app.get('/api/manager/teams/full', async (req, res) => {
   }
   try {
     const { rows: teams } = await pool.query(
-      `SELECT id, name, barcode, active, department FROM teams ORDER BY name ASC`
+      `SELECT id, name, barcode, active, department FROM teams
+       WHERE barcode IS NULL OR barcode NOT ILIKE 'FAB-INTERNAL-%'
+       ORDER BY name ASC`
     );
     const { rows: members } = await pool.query(
       `SELECT tm.id, tm.team_id, tm.name, tm.role, tm.active, tm.created_at, tm.employee_id,
@@ -8568,7 +9043,11 @@ app.get('/api/manager/teams', async (req, res) => {
     return res.status(401).json({ ok: false, error: 'not_authenticated', message: 'Manager login required.' });
   }
   try {
-    const { rows } = await pool.query(`SELECT id, name, barcode, active FROM teams WHERE active = 1 ORDER BY name ASC`);
+    const { rows } = await pool.query(
+      `SELECT id, name, barcode, active FROM teams
+       WHERE active = 1 AND (barcode IS NULL OR barcode NOT ILIKE 'FAB-INTERNAL-%')
+       ORDER BY name ASC`
+    );
     return res.json({ ok: true, teams: rows });
   } catch (err) {
     console.error('[manager teams]', err);
@@ -8845,10 +9324,58 @@ app.get('/api/manager/machine-areas', async (req, res) => {
       req.query.show_inactive === '1' || req.query.show_inactive === 'true';
     const rows = await phase1.fetchManagedMachines({ includeInactive: true });
     const filtered = showInactive ? rows : rows.filter((r) => Number(r.active) !== 0);
-    return res.json({ ok: true, machines: filtered.map(mapMachineForClient) });
+    return res.json({
+      ok: true,
+      machines: filtered.map(mapMachineForClient),
+      // Normal production: selector hidden, new FAB machines default to Simplified.
+      fab_workflow_selector: isFabWorkflowSelectorEnabled(),
+      fab_default_workflow: getDefaultFabWorkflow(),
+    });
   } catch (err) {
     console.error('[manager machine-areas]', err);
     return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not load machines.' });
+  }
+});
+
+/** Machine row incl. the optional fab_simplified flag (safe before the additive column exists). */
+async function loadMachineRowForClient(id) {
+  const { rows } = await pool.query(
+    `SELECT id, name, code, barcode, kiosk_slug, sort_order, active, workflow, assigned_team_id,
+            COALESCE(NULLIF(to_jsonb(machines)->>'fab_simplified', '')::int, 0) AS fab_simplified
+     FROM machines WHERE id = $1`,
+    [Number(id)]
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Everything that still ties a machine to its CURRENT Fabrication workflow.
+ * A workflow may only change when this list is empty. Stale carried-over staging rows
+ * (simplified End Shift re-stages its crew with no labor) are NOT blockers: they are released.
+ */
+async function fabWorkflowChangeBlockers(machineRow) {
+  return fabWorkflowAdmin.blockersFor(machineRow);
+}
+
+app.get('/api/manager/system/fab-schema', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const { rows } = await pool.query(
+      `SELECT to_regclass('public.fab_tank_workers') AS t,
+              (SELECT COUNT(*)::int FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'machines' AND column_name = 'fab_simplified') AS c`
+    );
+    const { getFabSchemaStatus } = require('./scripts/schema-migrate');
+    return res.json({
+      ok: true,
+      fab_tank_workers: Boolean(rows[0] && rows[0].t),
+      machines_fab_simplified: Number(rows[0] && rows[0].c) === 1,
+      last_migration: getFabSchemaStatus(),
+    });
+  } catch (err) {
+    console.error('[fab-schema status]', err);
+    return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not read schema status.' });
   }
 });
 
@@ -8858,6 +9385,16 @@ app.post('/api/manager/machine-areas', async (req, res) => {
   const body = req.body || {};
   const name = String(body.name || '').trim();
   if (!name) return res.status(400).json({ ok: false, error: 'validation', message: 'Machine name is required.' });
+  const fabWorkflowProvided =
+    body.fab_workflow !== undefined && body.fab_workflow !== null && body.fab_workflow !== '';
+  const requestedFabWorkflowRaw = fabWorkflowProvided ? parseFabWorkflow(body.fab_workflow) : null;
+  if (fabWorkflowProvided && !requestedFabWorkflowRaw) {
+    return res.status(400).json({
+      ok: false,
+      error: 'validation',
+      message: 'Invalid Fabrication workflow. Use phase (Phase-Based) or simplified (Simplified).',
+    });
+  }
   // Explicit workflow must be canonical. Do not silently coerce unknown values to winding.
   const workflowProvided = Object.prototype.hasOwnProperty.call(body, 'workflow');
   const workflow = parseMachineWorkflow(body.workflow, { allowDefault: !workflowProvided });
@@ -8868,6 +9405,25 @@ app.post('/api/manager/machine-areas', async (req, res) => {
       message: `Invalid workflow. Use one of: ${Object.values(MACHINE_WORKFLOWS).join(', ')}.`,
     });
   }
+  if (requestedFabWorkflowRaw === FAB_WORKFLOW.SIMPLIFIED && workflow !== MACHINE_WORKFLOWS.WINDING) {
+    return res.status(400).json({
+      ok: false,
+      error: 'validation',
+      message: 'Fabrication workflow only applies to Winding (FAB) machines.',
+    });
+  }
+  // Normal production use: Simplified is the only visible/selectable FAB workflow. Choosing anything
+  // other than the configured default requires the internal selector flag (FAB_WORKFLOW_SELECTOR=1).
+  const defaultFabWorkflow = getDefaultFabWorkflow();
+  if (requestedFabWorkflowRaw && requestedFabWorkflowRaw !== defaultFabWorkflow && !isFabWorkflowSelectorEnabled()) {
+    return res.status(403).json({
+      ok: false,
+      error: 'workflow_selector_disabled',
+      message: 'The Fabrication workflow cannot be chosen. New Winding (FAB) machines use Simplified Fabrication.',
+    });
+  }
+  const fabWorkflow =
+    requestedFabWorkflowRaw || (workflow === MACHINE_WORKFLOWS.WINDING ? defaultFabWorkflow : FAB_WORKFLOW.PHASE);
   let slug = slugFromMachineName(name);
   const ts = nowIso();
   try {
@@ -8881,7 +9437,21 @@ app.post('/api/manager/machine-areas', async (req, res) => {
        VALUES ($1,$2,$3,$4,$5,1,$6,$7,$7) RETURNING *`,
       [name, internalCode, null, slug, sortOrder, workflow, ts]
     );
-    return res.json({ ok: true, machine: mapMachineForClient(rows[0]) });
+    if (fabWorkflow === FAB_WORKFLOW.SIMPLIFIED) {
+      try {
+        await fabEmployees.setMachineFabWorkflow(rows[0].id, FAB_WORKFLOW.SIMPLIFIED);
+      } catch (fabErr) {
+        // Brand-new machine with no history: remove it so a half-configured kiosk is never left behind.
+        await pool.query(`DELETE FROM machines WHERE id = $1`, [rows[0].id]).catch(() => {});
+        console.error('[machine-areas create simplified]', fabErr);
+        return res.status(500).json({
+          ok: false,
+          error: 'fab_schema_unavailable',
+          message: 'Could not prepare the Simplified Fabrication schema. The machine was not created.',
+        });
+      }
+    }
+    return res.json({ ok: true, machine: mapMachineForClient(await loadMachineRowForClient(rows[0].id)) });
   } catch (err) {
     console.error('[manager machine-areas create]', err);
     if (String(err.message || '').includes('unique')) {
@@ -8902,13 +9472,51 @@ app.put('/api/manager/machine-areas/:id', async (req, res) => {
   }
   const sortOrder = body.sort_order != null ? Number(body.sort_order) : null;
   const active = body.active != null ? (body.active ? 1 : 0) : null;
+  const fabWorkflowProvided =
+    body.fab_workflow !== undefined && body.fab_workflow !== null && body.fab_workflow !== '';
+  const requestedFabWorkflow = fabWorkflowProvided ? parseFabWorkflow(body.fab_workflow) : null;
+  if (fabWorkflowProvided && !requestedFabWorkflow) {
+    return res.status(400).json({
+      ok: false,
+      error: 'validation',
+      message: 'Invalid Fabrication workflow. Use phase (Phase-Based) or simplified (Simplified).',
+    });
+  }
   try {
-    const { rows: existing } = await pool.query(
-      `SELECT id, name, active FROM machines WHERE id = $1`,
-      [id]
-    );
+    const existingRow = await loadMachineRowForClient(id);
+    const existing = existingRow ? [existingRow] : [];
     if (!existing.length) {
       return res.status(404).json({ ok: false, error: 'not_found', message: 'Machine not found.' });
+    }
+    let fabWorkflowChange = null;
+    if (requestedFabWorkflow) {
+      if (normalizeMachineWorkflow(existing[0].workflow) !== MACHINE_WORKFLOWS.WINDING) {
+        return res.status(400).json({
+          ok: false,
+          error: 'validation',
+          message: 'Fabrication workflow only applies to Winding (FAB) machines.',
+        });
+      }
+      const current = Number(existing[0].fab_simplified) === 1 ? FAB_WORKFLOW.SIMPLIFIED : FAB_WORKFLOW.PHASE;
+      if (requestedFabWorkflow !== current) {
+        if (!isFabWorkflowSelectorEnabled()) {
+          return res.status(403).json({
+            ok: false,
+            error: 'workflow_selector_disabled',
+            message: 'The Fabrication workflow cannot be changed from the Manager. Contact your administrator.',
+          });
+        }
+        const { blockers } = await fabWorkflowChangeBlockers(existing[0]);
+        if (blockers.length) {
+          return res.status(409).json({
+            ok: false,
+            error: 'active_assignments',
+            message: `Cannot change ${existing[0].name} to ${FAB_WORKFLOW_LABEL[requestedFabWorkflow]} while it has unresolved production assignments. End Shift or finish them first.`,
+            blockers,
+          });
+        }
+        fabWorkflowChange = requestedFabWorkflow;
+      }
     }
     if (active === 0 && Number(existing[0].active) !== 0) {
       const usage = await phase1.getMachineUsageSummary(id);
@@ -8921,6 +9529,13 @@ app.put('/api/manager/machine-areas/:id', async (req, res) => {
         });
       }
     }
+    let workflowNote = null;
+    if (fabWorkflowChange) {
+      const r = await fabEmployees.setMachineFabWorkflow(id, fabWorkflowChange);
+      workflowNote =
+        `${existing[0].name} is now ${FAB_WORKFLOW_LABEL[fabWorkflowChange]}.` +
+        (r.released_carry_over ? ` Released ${r.released_carry_over} carried-over employee assignment(s).` : '');
+    }
     await pool.query(
       `UPDATE machines SET
          name = $1,
@@ -8930,13 +9545,29 @@ app.put('/api/manager/machine-areas/:id', async (req, res) => {
        WHERE id = $5`,
       [name, sortOrder, active, nowIso(), id]
     );
-    const { rows } = await pool.query(
-      `SELECT id, name, code, barcode, kiosk_slug, sort_order, active, workflow FROM machines WHERE id = $1`,
-      [id]
-    );
-    return res.json({ ok: true, machine: mapMachineForClient(rows[0]) });
+    return res.json({
+      ok: true,
+      machine: mapMachineForClient(await loadMachineRowForClient(id)),
+      workflow_changed: Boolean(fabWorkflowChange),
+      message: workflowNote,
+    });
   } catch (err) {
     console.error('[manager machine-areas update]', err);
+    if (err && err.code === 'active_assignments') {
+      return res.status(409).json({
+        ok: false,
+        error: 'active_assignments',
+        message: err.message,
+        blockers: err.blockers || [],
+      });
+    }
+    if (err && err.code === 'fab_schema_unavailable') {
+      return res.status(500).json({
+        ok: false,
+        error: 'fab_schema_unavailable',
+        message: 'Could not prepare the Simplified Fabrication schema. The workflow was not changed.',
+      });
+    }
     return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not update machine.' });
   }
 });
@@ -10545,6 +11176,22 @@ app.get('/api/tanks', async (req, res) => {
   } catch (err) {
     console.warn('[tanks list] bulkhead summaries (noncritical):', err.message);
   }
+  if (statusFilter !== 'trash') {
+    try {
+      const deptMap = await tankDepartments.tankDepartmentSummaries(tanks.map((t) => t.id));
+      for (const t of tanks) {
+        const d = deptMap.get(Number(t.id));
+        t.departments = d ? d.departments : [];
+        // Legacy dome statuses are never shown as lifecycle status (Dome Install is part of FAB).
+        if (d && d.display_status) t.display_status = d.display_status;
+        // Complete Tank eligibility from actual FAB/Assembly/Testing/QA records (never the dome).
+        t.can_complete = d ? Boolean(d.can_complete) : false;
+        t.completion_blockers = d ? d.completion_blockers : [];
+      }
+    } catch (err) {
+      console.warn('[tanks list] department summaries (noncritical):', err.message);
+    }
+  }
   res.json({ ok: true, tanks, trash_count: trashCount });
 });
 
@@ -11026,9 +11673,8 @@ async function buildTankDailySummary(date) {
     let production_status = 'Waiting';
     if (tankStatus === 'archived') {
       production_status = 'Completed';
-    } else if (tankStatus === 'dome_installed' && !r.open_session_id) {
-      production_status = 'Dome Installed';
     } else if (completedPieces >= pieceCount && pieceCount > 0) {
+      // (Legacy dome_installed no longer gets its own label: Dome Install is part of FAB.)
       production_status = 'Ready to Complete';
     } else if (r.open_session_id) {
       const openSt = String(r.open_session_status || '').toLowerCase();
@@ -11455,6 +12101,16 @@ async function getTankReportPayload(id) {
   const tankRes = await pool.query(`SELECT ${TANK_SELECT_COLUMNS} FROM tanks WHERE id = $1`, [id]);
   if (!tankRes.rows.length) return { ok: false, status: 404, error: 'not_found', message: 'Tank not found.' };
   const tank = mapTankRowForApi(tankRes.rows[0]);
+  try {
+    const deptInfo = (await tankDepartments.tankDepartmentSummaries([id])).get(id);
+    if (deptInfo) {
+      tank.departments = deptInfo.departments;
+      if (deptInfo.display_status) tank.display_status = deptInfo.display_status;
+      tank.can_complete = Boolean(deptInfo.can_complete);
+    }
+  } catch (err) {
+    console.warn('[tank report] department summary (noncritical):', err.message);
+  }
   const logsAsc = await fetchTankLaborLogs(tank.tank_number);
   const emRes = await pool.query(`SELECT id, code, name, hourly_rate FROM employees`);
   const employeesByCode = new Map();
@@ -11585,7 +12241,8 @@ async function getTankReportPayload(id) {
     reportMeta.piece_count = pieceCount;
     reportMeta.completed_pieces = completedPieces;
     if (normalizeTankStatus(tank.status) !== 'archived' && completedPieces >= pieceCount && pieceCount > 0) {
-      const st = normalizeTankStatus(tank.status);
+      // Legacy dome statuses are displayed from the actual FAB/Assembly/Testing/QA records.
+      const st = tank.display_status ? String(tank.display_status) : normalizeTankStatus(tank.status);
       const postFab = new Set([
         'ready_for_assembly',
         'assembly_in_progress',
@@ -11596,9 +12253,7 @@ async function getTankReportPayload(id) {
         'testing_in_progress',
         'testing_failed',
         'removed_from_assembly',
-        'ready_for_dome_install',
-        'ready_for_final_completion',
-        'dome_installed',
+        'ready_to_complete',
         'rework_required',
       ]);
       if (!postFab.has(st) && !tank.fab_completed_at) {
@@ -11613,9 +12268,7 @@ async function getTankReportPayload(id) {
           ready_for_testing: 'Ready for Testing',
           testing_in_progress: 'Testing',
           removed_from_assembly: 'Removed from Assembly',
-          ready_for_dome_install: 'Ready for Dome Install',
-          ready_for_final_completion: 'Ready for Dome Install',
-          dome_installed: 'Dome Installed',
+          ready_to_complete: 'Ready to Complete',
           rework_required: 'Rework Required',
         };
         reportMeta.production_status = labels[st] || reportMeta.production_status;
@@ -11816,6 +12469,9 @@ async function getTankReportPayload(id) {
       piece_count: tank.piece_count,
       current_piece_number: tank.current_piece_number,
       status: tank.status,
+      display_status: tank.display_status || null,
+      can_complete: Boolean(tank.can_complete),
+      departments: tank.departments || [],
       registry_status: tankRes.rows[0].status,
       created_at: tank.created_at,
       first_scanned_at: tank.first_scanned_at,

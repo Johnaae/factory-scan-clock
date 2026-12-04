@@ -13,7 +13,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/styles.css?v=lhc-layout-1" />
+    <link rel="stylesheet" href="/styles.css?v=lhc-layout-11" />
     <link rel="stylesheet" href="/status-styles.css" />
   </head>
   <body>
@@ -114,7 +114,7 @@
             </div>
             <button id="btnAddTank" class="btn btn-primary manager-form-action-btn" type="button" data-i18n="tank.add">Add Tank</button>
           </div>
-          <div class="manager-tank-form-filters manager-form-grid manager-form-grid-2">
+          <div class="manager-tank-form-filters manager-tank-filter-grid">
             <div class="field">
               <label for="tankSearch">Search Tanks</label>
               <div class="manager-input-group">
@@ -132,6 +132,16 @@
                 <option value="all">All</option>
               </select>
             </div>
+            <div class="field">
+              <label for="tankDeptFilter">Department</label>
+              <select id="tankDeptFilter">
+                <option value="all" selected>All departments</option>
+                <option value="fab">FAB</option>
+                <option value="assembly">Assembly</option>
+                <option value="testing">Testing</option>
+                <option value="qa">QA/QC</option>
+              </select>
+            </div>
           </div>
           <div class="toolbar manager-toolbar">
             <button id="btnPrintSelectedTanks" class="btn btn-sm btn-primary" type="button" data-i18n="tank.printSelected">Print Selected</button>
@@ -142,11 +152,11 @@
         </div>
         <div class="card-body card-body--flush">
           <div class="table-wrap table-scroll manager-table-wrap">
-            <table class="manager-table">
+            <table class="manager-table manager-table--tanks">
               <thead id="tankTableHead">
                 <tr>
                   <th><input type="checkbox" id="tankSelectAll" aria-label="Select all" /></th>
-                  <th>Tank #</th><th>Project Name</th><th>Model</th><th>Pieces</th><th>Status</th><th>Created</th><th>Started</th><th>Duration</th><th>Actions</th>
+                  <th>Tank #</th><th>Project Name</th><th>Model</th><th>Pieces</th><th class="tank-ps-th">Production Status</th><th>Dome</th><th>Created</th><th>Started</th><th>Duration</th><th>Actions</th>
                 </tr>
               </thead>
               <tbody id="tankBody"></tbody>
@@ -803,6 +813,38 @@
       </div>
     </div>
 
+    <div id="addDomeBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
+      <div class="modal" role="document">
+        <div class="modal-head">
+          <h3 class="modal-title">Add Dome</h3>
+          <button id="btnCloseAddDome" class="btn btn-sm" type="button">Close</button>
+        </div>
+        <div class="modal-body">
+          <p id="addDomeSummary" class="add-dome-summary"></p>
+          <div class="field">
+            <label for="addDomePiece">Piece</label>
+            <select id="addDomePiece"></select>
+          </div>
+          <div class="field">
+            <label for="addDomeSelect">Available dome (completed inventory)</label>
+            <select id="addDomeSelect"></select>
+          </div>
+          <div class="field">
+            <label for="addDomeNote">Note (optional)</label>
+            <input id="addDomeNote" type="text" maxlength="300" placeholder="Why is this recorded manually?" />
+          </div>
+          <p class="add-dome-note">
+            Records the installation in Dome Inventory and the audit history. No labor or production time is created or changed.
+          </p>
+          <div class="toastline manager-alert" id="addDomeHint"></div>
+        </div>
+        <div class="modal-footer">
+          <button id="btnConfirmAddDome" class="btn btn-primary" type="button" disabled>Install Dome</button>
+          <button id="btnCancelAddDome" class="btn" type="button">Cancel</button>
+        </div>
+      </div>
+    </div>
+
     <div id="tankTrashConfirmBackdrop" class="modal-backdrop" role="dialog" aria-modal="true" aria-hidden="true">
       <div class="modal" role="document">
         <div class="modal-head">
@@ -857,7 +899,7 @@
 
     <script src="/manager-session.js?v=1"></script>
     <script src="/i18n.js"></script>
-    <script src="/dome-i18n.js?v=14"></script>
+    <script src="/dome-i18n.js?v=27"></script>
     <script src="/status-styles.js"></script>
     <script src="/tank-activity.js?v=2"></script>
     <script src="/session-details.js?v=5"></script>
@@ -867,7 +909,7 @@
     <script src="/machine-dashboard.js?v=13"></script>
     <script src="/team-dashboard.js?v=7"></script>
     <script src="/alert-sound.js?v=session-1"></script>
-    <script src="/manager.js?v=29"></script>
+    <script src="/manager.js?v=41"></script>
     <script>
       document.addEventListener('DOMContentLoaded', () => {
         if (window.FactoryI18n) {

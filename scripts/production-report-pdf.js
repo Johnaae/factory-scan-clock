@@ -6,6 +6,7 @@
  */
 
 const PDFDocument = require('pdfkit');
+const { fabWorkflowExport } = require('./tank-report-fab-workflow');
 
 const COL = {
   title: '#0f172a',
@@ -383,7 +384,13 @@ function buildTankReportPdfBuffer(data) {
   y = drawSectionHeading(doc, M, w, y, 'FAB SHOP');
   y = drawInfoGrid(doc, M, w, y, [
     { label: 'Winding Machine', value: meta.machine_name || '—' },
-    { label: 'FAB Team', value: meta.team_name || '—' },
+    {
+      label: 'FAB Team',
+      value:
+        meta.team_name && /^FAB Internal/i.test(String(meta.team_name))
+          ? 'Fabrication'
+          : meta.team_name || '—',
+    },
     {
       label: 'FAB Running Time',
       value: formatReportDuration({
@@ -418,9 +425,57 @@ function buildTankReportPdfBuffer(data) {
     },
     { label: 'FAB Downtime', value: data.downtime_total_display || '00:00' },
   ]);
-  y = drawSectionHeading(doc, M, w, y, 'FAB Phase Summary');
+  // —— FAB workflow: mode, reconciliation (raw vs deduplicated), Simplified by piece ——
+  const fabWf = fabWorkflowExport(data);
+  y = drawSectionHeading(doc, M, w, y, `FAB Workflow — ${fabWf.mode_label}`);
+  if (fabWf.reconciliation.length) {
+    y = drawTable(
+      doc,
+      M,
+      y,
+      [
+        { key: 'label', label: 'Line', width: 300 },
+        { key: 'display', label: 'Time', width: 60, align: 'right' },
+        { key: 'basis', label: 'Basis', width: 168 },
+      ],
+      fabWf.reconciliation.map((r) => ({ label: r.label, display: r.display, basis: r.basis })),
+      { emptyText: '' }
+    );
+  }
+  if (fabWf.showSimplified) {
+    y = drawSectionHeading(doc, M, w, y, 'Simplified Fabrication — Production Running Time by Piece');
+    y = drawTable(
+      doc,
+      M,
+      y,
+      [
+        { key: 'piece', label: 'Piece', width: 40 },
+        { key: 'running', label: 'Running', width: 60, align: 'right' },
+        { key: 'labor', label: 'Labor', width: 56, align: 'right' },
+        { key: 'activities', label: 'Activities', width: 160 },
+        { key: 'employees', label: 'Employees', width: 212 },
+      ],
+      fabWf.simplified_pieces.map((p) => ({
+        piece: `P${p.piece_number}`,
+        running: p.running_display,
+        labor: p.labor_display,
+        activities: p.activities.map((a) => `${a.name} ${a.running_display}`).join('; ') || '—',
+        employees: p.employees.map((e) => `${e.employee_name} ${e.total_display}`).join('; ') || '—',
+      })),
+      { emptyText: 'No Simplified Fabrication production recorded.' }
+    );
+  }
+  if (fabWf.showPhase) {
+    y = drawSectionHeading(
+      doc,
+      M,
+      w,
+      y,
+      fabWf.mode === 'mixed' ? 'FAB Phase Summary — Phase-Based Fabrication' : 'FAB Phase Summary'
+    );
+  }
 
-  const phaseRows = (phaseSummary || []).map((p) => ({
+  const phaseRows = (fabWf.showPhase ? fabWf.phase_summary : []).map((p) => ({
     phase: p.phase_name || p.phase_code || '—',
     status: p.status_label || p.status || '—',
     time: formatReportDuration({
@@ -430,42 +485,55 @@ function buildTankReportPdfBuffer(data) {
     }),
     detail: p.summary_line || '',
   }));
-  y = drawTable(
-    doc,
-    M,
-    y,
-    [
-      { key: 'phase', label: 'Phase', width: 110 },
-      { key: 'status', label: 'Status', width: 70 },
-      { key: 'time', label: 'Time', width: 60, align: 'right' },
-      { key: 'detail', label: 'Summary', width: 288 },
-    ],
-    phaseRows,
-    { emptyText: 'No phase activity recorded.' }
-  );
-
-  // Labor breakdown (membership history) — same source as on-screen Tank Report
-  const memberBreakdown = (teamProduction && teamProduction.member_breakdown) || [];
-  if (memberBreakdown.length) {
-    y = drawSectionHeading(doc, M, w, y, 'FAB Labor Breakdown (membership history)');
+  if (fabWf.showPhase) {
     y = drawTable(
       doc,
       M,
       y,
       [
-        { key: 'employee', label: 'Employee', width: 160 },
-        { key: 'team', label: 'Team(s)', width: 220 },
-        { key: 'time', label: 'Time on tank', width: 148, align: 'right' },
+        { key: 'phase', label: 'Phase', width: 110 },
+        { key: 'status', label: 'Status', width: 70 },
+        { key: 'time', label: 'Time', width: 60, align: 'right' },
+        { key: 'detail', label: 'Summary', width: 288 },
       ],
-      memberBreakdown.map((m) => ({
-        employee: m.employee_name || '—',
-        team: m.team_name || '—',
-        time: formatReportDuration({
-          ms: m.total_ms,
-          hours: m.total_hours,
-          display: m.total_hours_display,
-        }),
-      })),
+      phaseRows,
+      { emptyText: 'No phase activity recorded.' }
+    );
+  }
+
+  // Individual employee labor (combined across both workflows, each employee counted once)
+  const memberBreakdown = (teamProduction && teamProduction.member_breakdown) || [];
+  if (memberBreakdown.length) {
+    y = drawSectionHeading(doc, M, w, y, 'FAB Employee Labor (combined, deduplicated)');
+    const laborRows = fabWf.employees.map((e) => ({
+      employee: e.employee_name || '—',
+      workflows: e.workflows_label || '—',
+      phase: formatXhYmFromMs(e.phase_ms),
+      simplified: formatXhYmFromMs(e.simplified_ms),
+      time: formatXhYmFromMs(e.total_ms),
+      cost: `$${e.estimated_cost.toFixed(2)}`,
+    }));
+    laborRows.push({
+      employee: 'TOTAL',
+      workflows: '',
+      phase: '',
+      simplified: '',
+      time: formatXhYmFromMs(fabWf.totals.labor_ms),
+      cost: `$${fabWf.totals.estimated_cost.toFixed(2)}`,
+    });
+    y = drawTable(
+      doc,
+      M,
+      y,
+      [
+        { key: 'employee', label: 'Employee', width: 120 },
+        { key: 'workflows', label: 'Workflow(s)', width: 150 },
+        { key: 'phase', label: 'Phase-Based', width: 60, align: 'right' },
+        { key: 'simplified', label: 'Simplified', width: 60, align: 'right' },
+        { key: 'time', label: 'Combined', width: 70, align: 'right' },
+        { key: 'cost', label: 'Cost', width: 68, align: 'right' },
+      ],
+      laborRows,
       { emptyText: 'No labor membership history.' }
     );
   }
@@ -477,14 +545,14 @@ function buildTankReportPdfBuffer(data) {
       M,
       w,
       y,
-      `${phase.phase_name || phase.phase_code || 'Phase'} · ${formatReportDuration({
+      `${phase.phase_name || phase.phase_code || 'Phase'} · raw sessions ${formatReportDuration({
         ms: phase.phase_total_duration_ms,
         hours: phase.phase_total_hours,
         display: phase.phase_total_display,
       })}`
     );
     const sessionRows = (phase.sessions || []).map((s) => ({
-      team: s.team_name || '—',
+      team: `${s.team_name || '—'} · ${s.workflow === 'simplified' ? 'Simplified' : 'Phase-Based'}`,
       start: fmtWhen(s.started_at),
       end:
         s.status === 'running'
@@ -501,11 +569,11 @@ function buildTankReportPdfBuffer(data) {
       M,
       y,
       [
-        { key: 'team', label: 'Team', width: 100 },
-        { key: 'start', label: 'Start', width: 120 },
-        { key: 'end', label: 'End', width: 120 },
+        { key: 'team', label: 'Team · Workflow', width: 140 },
+        { key: 'start', label: 'Start', width: 110 },
+        { key: 'end', label: 'End', width: 110 },
         { key: 'duration', label: 'Duration', width: 70, align: 'right' },
-        { key: 'status', label: 'Status', width: 118 },
+        { key: 'status', label: 'Status', width: 98 },
       ],
       sessionRows,
       { emptyText: 'No sessions for this phase.' }

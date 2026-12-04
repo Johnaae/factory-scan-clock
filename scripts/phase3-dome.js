@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Phase 3 — Dome Shop kiosk, Dome Inventory, Fabrication Dome Install, Complete Tank dome gate.
+ * Phase 3 — Dome Shop kiosk, Dome Inventory, Fabrication Dome Install (no Complete Tank dome gate; only an open Dome Install session blocks).
  * Tables: scripts/phase3-schema-sql.js (created by the startup schema pass).
  *
  * Dome production labor lives in dome_labor_sessions / dome_labor_participants (one row per
@@ -112,7 +112,8 @@ function isDomeTankStatus(status) {
  * Whether inventory Dome Install (picker) may start on this tank.
  * - Legacy: ready_for_dome_install (and aliases) — exclusive post-QA path preserved.
  * - New: FAB / rework on winding BEFORE Assembly (fab_completed_at null, or rework_required).
- * Dome Install is NOT required before Assembly — existing soft gate remains Manager Complete Tank only.
+ * Dome Install is NOT required before Assembly or for Complete Tank — a missing dome never blocks
+ * completion, and installing/removing a dome never changes tanks.status.
  */
 function canStartDomeInstallOnTank(tank) {
   if (!tank || tank.deleted_at) return false;
@@ -2385,24 +2386,20 @@ function createPhase3Dome(pool, helpers = {}) {
          WHERE id = $1`,
         [dome.id, ts, inst.tank_id, inst.tank_number, inst.piece_number]
       );
-      // Legacy post-QA Ready-for-Dome tanks → dome_installed (waiting for Manager Complete).
-      // FAB-path installs leave the tank status unchanged so Tank Complete can still release to Assembly.
+      // Dome Install is part of FAB: installing a dome NEVER advances (or regresses) the tank
+      // lifecycle. tanks.status is left exactly as it was — legacy ready_for_dome_install /
+      // dome_installed rows keep their historical status and are completed from the actual
+      // FAB / Assembly / Testing / QA records (see evaluateCompletionReadiness).
       let nextTankStatus = null;
       const { rows: curTank } = await client.query(
         `SELECT status FROM tanks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
         [inst.tank_id]
       );
       const curStatus = curTank[0] ? curTank[0].status : null;
-      if (isDomeTankStatus(curStatus)) {
-        const { rows: tankRows } = await client.query(
-          `UPDATE tanks SET status = 'dome_installed', updated_at = $2::timestamptz
-           WHERE id = $1 AND deleted_at IS NULL AND LOWER(TRIM(COALESCE(status, ''))) = ANY($3::text[])
-           RETURNING status`,
-          [inst.tank_id, ts, DOME_TANK_STATUSES]
-        );
-        nextTankStatus = tankRows.length ? 'dome_installed' : null;
-      } else if (curTank[0]) {
+      if (curTank[0]) {
         nextTankStatus = normalizeTankStatusKey(curStatus) || curStatus;
+      }
+      if (curTank[0] && !isDomeTankStatus(curStatus)) {
         // Keep WIP piece pointer so FAB kiosk refresh can restore Ready-for-Next-Phase context.
         const pieceNum = Number(inst.piece_number);
         if (Number.isInteger(pieceNum) && pieceNum >= 1 && pieceNum <= 8) {
@@ -2421,7 +2418,7 @@ function createPhase3Dome(pool, helpers = {}) {
         `kiosk:${machine.name}`,
         ts
       );
-      const fabPath = !isDomeTankStatus(curStatus) && nextTankStatus !== 'dome_installed';
+      const fabPath = !isDomeTankStatus(curStatus) && normalizeTankStatusKey(curStatus) !== 'dome_installed';
       return okResult({
         action: 'dome_install_finished',
         installation_id: Number(inst.id),
@@ -2435,7 +2432,7 @@ function createPhase3Dome(pool, helpers = {}) {
         keep_kiosk_tank: fabPath,
         message: fabPath
           ? `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}. Select another Piece or Change Phase when ready.`
-          : `Dome ${dome.dome_number} installed on Tank ${inst.tank_number}. Tank status: Dome Installed.`,
+          : `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}.`,
       });
     });
   }
@@ -2628,40 +2625,17 @@ function createPhase3Dome(pool, helpers = {}) {
         [dome.id, ts]
       );
 
-      // Legacy Ready-for-Dome tanks: if no installed domes remain, reopen Ready for Dome Install.
+      // Removing a dome never regresses the tank lifecycle: tanks.status is not touched
+      // (legacy dome_installed tanks keep their historical status). Reported for the caller only.
       let tankStatus = null;
-      let tankStatusUpdated = false;
+      const tankStatusUpdated = false;
       const tid = Number(inst.tank_id);
       if (Number.isInteger(tid) && tid > 0) {
         const { rows: tankRows } = await client.query(
-          `SELECT id, status FROM tanks WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+          `SELECT id, status FROM tanks WHERE id = $1 AND deleted_at IS NULL`,
           [tid]
         );
-        const tank = tankRows[0] || null;
-        if (tank) {
-          tankStatus = tank.status;
-          const { rows: remain } = await client.query(
-            `SELECT COUNT(*)::int AS n FROM dome_installations
-             WHERE tank_id = $1 AND status = 'installed'`,
-            [tid]
-          );
-          const remainingInstalled = Number(remain[0].n) || 0;
-          if (
-            remainingInstalled === 0 &&
-            normalizeTankStatusKey(tank.status) === 'dome_installed'
-          ) {
-            const { rows: upd } = await client.query(
-              `UPDATE tanks SET status = 'ready_for_dome_install', updated_at = $2::timestamptz
-               WHERE id = $1 AND deleted_at IS NULL AND LOWER(TRIM(COALESCE(status, ''))) = 'dome_installed'
-               RETURNING status`,
-              [tid, ts]
-            );
-            if (upd.length) {
-              tankStatus = upd[0].status;
-              tankStatusUpdated = true;
-            }
-          }
-        }
+        tankStatus = tankRows[0] ? tankRows[0].status : null;
       }
 
       await logEvent(
@@ -2703,6 +2677,167 @@ function createPhase3Dome(pool, helpers = {}) {
         returned_to_inventory: true,
         inventory_status: 'available',
         message: `Dome ${inst.dome_number} removed from Tank ${inst.tank_number} and returned to Dome Inventory as Available.`,
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------- Manager manual Dome Install
+
+  /**
+   * Tank states where a manager may record a dome: any non-trashed tank, including archived
+   * (Completed) ones — a missing dome can be added after the fact. Archived tanks are never
+   * reopened: only the installation row, inventory and audit event are written (the status
+   * rule below only moves legacy Ready-for-Dome tanks, never archived ones).
+   */
+  function managerCanRecordDome(tank) {
+    if (!tank || tank.deleted_at) return false;
+    return true;
+  }
+
+  /**
+   * Read-only: pieces + available inventory for the manager "Add Dome" modal.
+   * Pieces already installed / installing are listed but not selectable.
+   */
+  async function managerDomeInstallOptions(tankId, filters = {}) {
+    if (!(await isReady())) return notReady();
+    const tid = Number(tankId);
+    if (!Number.isInteger(tid) || tid <= 0) return errResult(400, 'validation', 'Invalid tank.');
+    const { rows: tr } = await pool.query(`SELECT * FROM tanks WHERE id = $1`, [tid]);
+    const tank = tr[0];
+    if (!tank || tank.deleted_at) return errResult(404, 'tank_not_found', 'Tank not found.');
+    const eligible = managerCanRecordDome(tank);
+    const { rows: pr } = await pool.query(
+      `SELECT piece_number FROM tank_pieces WHERE tank_id = $1 ORDER BY piece_number`,
+      [tid]
+    );
+    let pieceNumbers = pr.map((r) => Number(r.piece_number)).filter((n) => n >= 1 && n <= 8);
+    if (!pieceNumbers.length) {
+      const n = Math.min(8, Math.max(1, Number(tank.piece_count) || 1));
+      pieceNumbers = Array.from({ length: n }, (_, i) => i + 1);
+    }
+    const { rows: live } = await pool.query(
+      `SELECT i.piece_number, i.status, d.dome_number
+       FROM dome_installations i JOIN domes d ON d.id = i.dome_id
+       WHERE i.tank_id = $1 AND i.status IN ('in_progress', 'installed')`,
+      [tid]
+    );
+    const liveByPiece = new Map(live.map((r) => [Number(r.piece_number), r]));
+    const pieces = pieceNumbers.map((n) => {
+      const l = liveByPiece.get(n);
+      return {
+        piece_number: n,
+        installed: Boolean(l),
+        install_status: l ? l.status : null,
+        dome_number: l ? l.dome_number : null,
+      };
+    });
+    const avail = eligible ? await listAvailableDomes(filters) : okResult({ domes: [] });
+    if (!avail.ok) return avail;
+    const pendingPieces = pieces.filter((p) => !p.installed).map((p) => p.piece_number);
+    return okResult({
+      tank_id: Number(tank.id),
+      tank_number: tank.tank_number,
+      tank_status: tank.status,
+      eligible,
+      can_add: eligible && pendingPieces.length > 0,
+      pieces,
+      pending_pieces: pendingPieces,
+      domes: avail.body.domes,
+    });
+  }
+
+  /**
+   * Manager-only manual Dome Install. Same inventory + one-live-per-piece rules as the kiosk
+   * Dome Install (dome must be completed + available; piece must have no live install), but
+   * writes the finished installation directly: no machine session, no labor, no timers touched.
+   * Audit: dome_events 'manual_install' with the manager's username.
+   */
+  async function managerInstallDome(body = {}, performedBy = 'manager') {
+    if (!(await isReady())) return notReady();
+    const tankId = Number(body.tank_id);
+    const domeId = Number(body.dome_id);
+    const pieceNumber = Number(body.piece_number);
+    if (!Number.isInteger(tankId) || tankId <= 0) return errResult(400, 'validation', 'Select a tank.');
+    if (!Number.isInteger(pieceNumber) || pieceNumber < 1 || pieceNumber > 8) {
+      return errResult(400, 'need_piece', 'Select a piece for this dome.');
+    }
+    if (!Number.isInteger(domeId) || domeId <= 0) return errResult(400, 'dome_required', 'Select an available dome.');
+    const note = body.note != null ? String(body.note).trim().slice(0, 300) || null : null;
+    const by = `manager:${String(performedBy || 'manager').slice(0, 190)}`;
+
+    return withTransaction(async (client) => {
+      const tank = await lockDomeTank(client, { tankId });
+      if (!tank || tank.deleted_at) return errResult(404, 'tank_not_found', 'Tank not found.');
+      if (!managerCanRecordDome(tank)) {
+        return errResult(
+          409,
+          'tank_not_eligible',
+          `Tank ${tank.tank_number} is not available — a dome cannot be added.`
+        );
+      }
+      const live = await pieceLiveInstall(client, tank.id, pieceNumber);
+      if (live) return liveInstallError(tank, live, pieceNumber);
+
+      const dome = await lockDome(client, domeId);
+      if (!dome) return errResult(404, 'not_found', 'Dome not found.');
+      if (dome.production_status !== 'completed' || dome.inventory_status !== 'available') {
+        return errResult(409, 'dome_unavailable', `Dome ${dome.dome_number} is no longer available. Select a different dome.`);
+      }
+      const { rows: pieceRows } = await client.query(
+        `SELECT id FROM tank_pieces WHERE tank_id = $1 AND piece_number = $2`,
+        [tank.id, pieceNumber]
+      );
+      const configured = Math.min(8, Math.max(1, Number(tank.piece_count) || 1));
+      if (!pieceRows[0] && pieceNumber > configured) {
+        return errResult(409, 'need_piece', `Piece ${pieceNumber} is not configured on Tank ${tank.tank_number}.`);
+      }
+      const pieceId = pieceRows[0] ? Number(pieceRows[0].id) : null;
+      const ts = nowIso();
+      const { rows: ins } = await client.query(
+        `INSERT INTO dome_installations
+           (dome_id, tank_id, tank_number, piece_number, piece_id, machine_id, team_id, status, current_session_id,
+            started_at, finished_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NULL, NULL, 'installed', NULL,
+                 $6::timestamptz, $6::timestamptz, $6::timestamptz, $6::timestamptz)
+         RETURNING id`,
+        [dome.id, tank.id, tank.tank_number, pieceNumber, pieceId, ts]
+      );
+      const installationId = Number(ins[0].id);
+      await client.query(
+        `UPDATE domes SET inventory_status = 'installed', installed_at = $2::timestamptz, installed_tank_id = $3,
+                installed_tank_number = $4, installed_piece_number = $5, updated_at = $2::timestamptz
+         WHERE id = $1`,
+        [dome.id, ts, tank.id, tank.tank_number, pieceNumber]
+      );
+      // Same rule as finishInstall: a dome never changes tanks.status (no advance, no reopen).
+      const nextTankStatus = normalizeTankStatusKey(tank.status) || tank.status;
+      await logEvent(
+        client,
+        dome.id,
+        'manual_install',
+        {
+          manual: true,
+          installation_id: installationId,
+          tank_id: Number(tank.id),
+          tank_number: tank.tank_number,
+          piece_number: pieceNumber,
+          note,
+          tank_status_after: nextTankStatus,
+        },
+        by,
+        ts
+      );
+      return okResult({
+        action: 'dome_manual_installed',
+        installation_id: installationId,
+        tank_id: Number(tank.id),
+        tank_number: tank.tank_number,
+        piece_number: pieceNumber,
+        dome_id: Number(dome.id),
+        dome_number: dome.dome_number,
+        tank_status: nextTankStatus,
+        inventory_status: 'installed',
+        message: `Dome ${dome.dome_number} installed on Tank ${tank.tank_number} Piece ${pieceNumber}.`,
       });
     });
   }
@@ -2782,41 +2917,30 @@ function createPhase3Dome(pool, helpers = {}) {
   // ---------------------------------------------------------------- Complete Tank gate
 
   /**
-   * Runs inside finalizeTankCompletion's transaction. Blocks when a Dome Install is still in
-   * progress, or when no dome is installed and no override reason was given.
+   * Runs inside finalizeTankCompletion's transaction (after the FAB / Assembly / Testing / QA
+   * readiness check). A missing, pending or installed dome is NEVER a completion requirement —
+   * Dome Install belongs to FAB. The only thing checked is a Dome Install that is still running
+   * (open labor session on a Fabrication kiosk): completing underneath it would orphan that
+   * labor, so it must be finished or cancelled first.
+   *
+   * The former "no dome → manager override reason" rule is retired. Arguments are accepted for
+   * backward compatibility with existing callers/clients and are ignored; historical rows in
+   * tank_dome_completion_overrides are kept untouched.
    */
-  function makeCompletionGate(overrideReason, performedBy) {
-    const reason = overrideReason != null ? String(overrideReason).trim().slice(0, 500) : '';
+  function makeCompletionGate(_overrideReason, _performedBy) {
     return async (client, tank) => {
       if (!(await isReady())) return null;
-      await client.query(`SELECT id FROM tanks WHERE id = $1 FOR UPDATE`, [tank.id]);
       const { rows } = await client.query(
-        `SELECT status, COUNT(*)::int AS n FROM dome_installations
-         WHERE tank_id = $1 AND status IN ('in_progress', 'installed') GROUP BY status`,
+        `SELECT COUNT(*)::int AS n FROM dome_installations WHERE tank_id = $1 AND status = 'in_progress'`,
         [tank.id]
       );
-      const counts = Object.fromEntries(rows.map((r) => [r.status, r.n]));
-      if (counts.in_progress) {
+      if (rows[0] && rows[0].n > 0) {
         return errResult(
           409,
           'dome_install_in_progress',
           `Tank ${tank.tank_number} has a Dome Install in progress. Finish or cancel it at the Fabrication kiosk first.`
         );
       }
-      if (counts.installed) return null;
-      if (reason.length < 3) {
-        return errResult(
-          409,
-          'dome_required',
-          `No dome is recorded as installed on Tank ${tank.tank_number}. Install a dome at the Fabrication kiosk, or complete with a manager override reason.`,
-          { override_allowed: true }
-        );
-      }
-      await client.query(
-        `INSERT INTO tank_dome_completion_overrides (tank_id, tank_number, reason, performed_by, performed_at)
-         VALUES ($1, $2, $3, $4, NOW())`,
-        [tank.id, tank.tank_number, reason, performedBy || 'manager']
-      );
       return null;
     };
   }
@@ -2856,6 +2980,8 @@ function createPhase3Dome(pool, helpers = {}) {
     finishInstall,
     cancelInstall,
     undoDomeInstall,
+    managerDomeInstallOptions,
+    managerInstallDome,
     isDomeQuarantineReady,
     resumeEndShiftInstalls,
     machineDomeUsage,

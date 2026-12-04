@@ -234,8 +234,280 @@
       .dome-pick-confirm { margin: 0; font-size: 1.1rem; font-weight: 800; color: #1e3a5f; }
       .dome-modal-actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
       .dome-modal-actions button { min-height: 56px; min-width: 140px; font-size: 16px; font-weight: 800; }
+      /* —— Simplified FAB: modern light theme (Assembly / Dome aligned) —— */
+      .kiosk-page:has(#fabSimplifiedRoot:not([hidden])) {
+        max-width: min(1680px, 100%);
+        --fab-blue: #1d4ed8;
+        --fab-blue-soft: #eff6ff;
+        --fab-green: #15803d;
+        --fab-border: #e2e8f0;
+        --fab-text: #0f172a;
+        --fab-muted: #64748b;
+      }
+      #fabSimplifiedRoot.scan-panel {
+        border: 1px solid var(--fab-border, #e2e8f0);
+        border-radius: 18px;
+        box-shadow: 0 8px 28px rgba(15, 23, 42, 0.06);
+        background: #fff;
+        padding: 18px 18px 20px;
+      }
+      #fabSimplifiedRoot .scan-panel-head h2 {
+        font-size: clamp(1.35rem, 2.4vw, 1.75rem);
+        font-weight: 900;
+        color: #0f172a;
+        letter-spacing: -0.01em;
+      }
+      #fabSimplifiedRoot .scan-panel-head p {
+        margin-top: 6px;
+        color: #475569;
+        font-weight: 600;
+        font-size: 1rem;
+        line-height: 1.4;
+      }
+      #fabSimplifiedRoot .scan-input-row {
+        margin-top: 14px;
+        padding: 14px;
+        border: 1px solid var(--fab-border, #e2e8f0);
+        border-radius: 14px;
+        background: linear-gradient(180deg, #f8fbff 0%, #f8fafc 100%);
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.8);
+      }
+      #fabSimplifiedRoot .scan-input-row label {
+        font-size: 0.8rem;
+        font-weight: 800;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+        color: var(--fab-muted, #64748b);
+      }
+      #fabSimplifiedRoot .scan-input-wrap--scanner input {
+        min-height: 56px;
+        font-size: 1.1rem;
+        font-weight: 700;
+        border: 2px solid #94a3b8;
+        border-radius: 12px;
+        padding: 10px 14px;
+      }
+      #fabSimplifiedRoot .scan-input-wrap--scanner input:focus {
+        outline: none;
+        border-color: #2563eb;
+        box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+      }
+      #fabSimplifiedRoot .scan-submit-btn {
+        min-height: 56px;
+        min-width: 110px;
+        font-size: 1rem;
+        font-weight: 900;
+        border-radius: 12px;
+        background: #1d4ed8;
+        border-color: #1d4ed8;
+        color: #fff;
+      }
+      #fabScanWarning.scan-warning {
+        margin-top: 12px;
+        padding: 12px 14px;
+        border-radius: 12px;
+        font-size: 0.98rem;
+        font-weight: 700;
+        line-height: 1.35;
+      }
+      #fabScanWarning.fab-msg--success {
+        background: #ecfdf5; color: #065f46; border: 1px solid #6ee7b7;
+      }
+      #fabScanWarning.fab-msg--info {
+        background: #eff6ff; color: #1e40af; border: 1px solid #93c5fd;
+      }
+      #fabScanWarning.fab-msg--warning {
+        background: #fffbeb; color: #92400e; border: 1px solid #fcd34d;
+      }
+      #fabScanWarning.fab-msg--error {
+        background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca;
+      }
+      .fab-tank-info {
+        margin-top: 14px; padding: 14px 16px;
+        border: 1px solid #bfdbfe; border-radius: 14px;
+        background: linear-gradient(180deg, #eff6ff 0%, #fff 100%);
+        box-shadow: 0 2px 10px rgba(29, 78, 216, 0.06);
+        display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+      }
+      .fab-tank-info-label {
+        font-size: 0.75rem; font-weight: 900; letter-spacing: 0.08em;
+        text-transform: uppercase; color: #1d4ed8;
+      }
+      .fab-tank-info-value {
+        font-size: clamp(1.4rem, 3vw, 1.75rem); font-weight: 900; color: #0f172a; letter-spacing: -0.02em;
+      }
+      .fab-assign-panel {
+        margin-top: 14px; padding: 16px;
+        border: 1px solid var(--fab-border, #e2e8f0); border-radius: 16px;
+        background: #fff; display: grid; gap: 12px;
+        box-shadow: 0 4px 16px rgba(15, 23, 42, 0.05);
+      }
+      .fab-assign-panel > label {
+        margin: 0; font-size: 0.8rem; font-weight: 900;
+        letter-spacing: 0.05em; text-transform: uppercase; color: var(--fab-muted, #64748b);
+      }
+      /* Author display rules override UA [hidden] — force progressive steps to stay hidden. */
+      .fab-tank-info[hidden],
+      .fab-assign-panel[hidden],
+      #fabSimplifiedRoot [hidden],
+      #legacyWindingRoot[hidden] {
+        display: none !important;
+      }
+      .fab-assign-row { display: flex; flex-wrap: wrap; gap: 10px; align-items: stretch; min-width: 0; }
+      .fab-assign-row select {
+        flex: 999 1 200px; width: 0; min-width: 0; max-width: 100%; min-height: 56px;
+        font-size: 1.05rem; font-weight: 700;
+        border: 2px solid #94a3b8; border-radius: 12px; padding: 8px 12px;
+        background: #fff; color: #0f172a;
+      }
+      .fab-assign-row select:focus {
+        outline: none; border-color: #2563eb; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+      }
+      .fab-assign-row .btn-touch {
+        flex: 1 0 140px; min-width: 140px; min-height: 56px; font-weight: 800; border-radius: 12px;
+      }
+      .fab-employee-chips {
+        display: flex; flex-wrap: wrap; gap: 8px; min-height: 36px; justify-content: flex-start;
+        padding: 4px 0;
+      }
+      .fab-chip, .fab-employee-chips .ak-badge {
+        display: inline-flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 999px;
+        background: #dbeafe; color: #1e40af; font-weight: 800; border: 1px solid #93c5fd;
+        cursor: pointer; font: inherit; font-size: 0.95rem;
+        box-shadow: 0 1px 2px rgba(30, 64, 175, 0.08);
+      }
+      .fab-chip:hover, .fab-employee-chips .ak-badge:hover {
+        background: #bfdbfe;
+      }
+      .fab-hint { margin: 0; color: #475569; font-weight: 650; font-size: 0.95rem; line-height: 1.4; }
+      #btnFabConfirm {
+        width: 100%; min-height: 68px; font-size: 1.15rem !important; font-weight: 900;
+        letter-spacing: 0.05em; border-radius: 14px !important;
+        background: #1d4ed8 !important; border-color: #1d4ed8 !important; color: #fff !important;
+        box-shadow: 0 6px 16px rgba(29, 78, 216, 0.28);
+      }
+      #btnFabConfirm:not(:disabled):hover {
+        background: #1e40af !important; border-color: #1e40af !important;
+      }
+      #btnFabConfirm:disabled {
+        opacity: 0.42; cursor: not-allowed; filter: grayscale(0.25); box-shadow: none;
+      }
+      .fab-card-grid {
+        display: grid; gap: 16px; margin-top: 18px; align-items: start;
+        grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+      }
+      .fab-prod-card, .ak-team-card.fab-prod-card {
+        border: 2px solid #e2e8f0; border-radius: 16px; padding: 16px;
+        background: #fff; display: grid; gap: 12px; min-width: 0;
+        grid-template-columns: minmax(0, 1fr); align-content: start;
+        box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+      }
+      .fab-prod-card.is-working {
+        border-color: #22c55e;
+        background: linear-gradient(180deg, #f0fdf4 0%, #fff 56px);
+        box-shadow: 0 8px 22px rgba(22, 163, 74, 0.12);
+      }
+      .fab-prod-card.is-not-started, .fab-prod-card.is-ready {
+        border-color: #93c5fd;
+        background: linear-gradient(180deg, #eff6ff 0%, #fff 56px);
+      }
+      .fab-prod-card.is-lunch {
+        border-color: #f59e0b; background: linear-gradient(180deg, #fffbeb 0%, #fff 56px);
+      }
+      .fab-prod-card.is-paused,
+      .fab-prod-card.is-downtime,
+      .fab-prod-card.is-qa_qc {
+        border-color: #fb923c; background: linear-gradient(180deg, #fff7ed 0%, #fff 56px);
+      }
+      .fab-prod-card.is-downtime { border-color: #8b5cf6; background: linear-gradient(180deg, #f5f3ff 0%, #fff 56px); }
+      .fab-prod-card.is-qa_qc { border-color: #ef4444; background: linear-gradient(180deg, #fef2f2 0%, #fff 56px); }
+      .fab-prod-head, .fab-prod-card .ak-team-head {
+        display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px; align-items: flex-start;
+      }
+      .fab-prod-identity { display: grid; gap: 4px; min-width: 0; flex: 1 1 auto; }
+      .fab-prod-tank {
+        margin: 0; font-size: clamp(1.25rem, 2.4vw, 1.45rem); font-weight: 900;
+        color: #0f172a; letter-spacing: -0.02em; overflow-wrap: break-word;
+      }
+      .fab-prod-piece {
+        margin: 0; font-size: 1rem; font-weight: 800; color: #1d4ed8;
+      }
+      .fab-prod-title, .fab-prod-card .ak-team-title {
+        margin: 0; font-size: 1.35rem; font-weight: 900; color: #0f172a;
+        flex: 1 1 auto; overflow-wrap: break-word;
+      }
+      .fab-prod-badge, .fab-prod-card .ak-badge {
+        display: inline-block; padding: 7px 12px; border-radius: 999px; font-size: 0.78rem; font-weight: 900;
+        letter-spacing: 0.05em; text-transform: uppercase; white-space: nowrap;
+        background: #e2e8f0; color: #334155; border: 1px solid transparent;
+      }
+      .fab-prod-card.is-working .fab-prod-badge,
+      .fab-prod-card .ak-badge.fab-badge--working { background: #dcfce7; color: #166534; border-color: #86efac; }
+      .fab-prod-card.is-not-started .fab-prod-badge,
+      .fab-prod-card .ak-badge.fab-badge--ready { background: #dbeafe; color: #1e40af; border-color: #93c5fd; }
+      .fab-prod-card.is-lunch .fab-prod-badge,
+      .fab-prod-card .ak-badge.fab-badge--lunch { background: #fef3c7; color: #92400e; border-color: #fcd34d; }
+      .fab-prod-card.is-paused .fab-prod-badge,
+      .fab-prod-card .ak-badge.fab-badge--paused { background: #ffedd5; color: #9a3412; border-color: #fdba74; }
+      .fab-prod-card.is-downtime .fab-prod-badge,
+      .fab-prod-card .ak-badge.fab-badge--downtime { background: #ede9fe; color: #5b21b6; border-color: #c4b5fd; }
+      .fab-prod-card.is-qa_qc .fab-prod-badge,
+      .fab-prod-card .ak-badge.fab-badge--qa { background: #fee2e2; color: #b91c1c; border-color: #fca5a5; }
+      .fab-metrics, .fab-prod-card .ak-metrics {
+        display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+      }
+      .fab-metric, .fab-prod-card .ak-metric {
+        background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 12px;
+        display: grid; gap: 4px;
+      }
+      .fab-metric-label, .fab-prod-card .ak-metric-label {
+        font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.07em;
+        color: #64748b; font-weight: 800;
+      }
+      .fab-metric-value, .fab-prod-card .ak-metric-value {
+        font-size: clamp(1.35rem, 2.8vw, 1.65rem); font-weight: 900; color: #0f172a;
+        font-variant-numeric: tabular-nums; letter-spacing: -0.02em; line-height: 1.1;
+      }
+      .fab-prod-card.is-working .fab-metric-value { color: #166534; }
+      .fab-roster, .fab-prod-card .ak-roster {
+        margin: 0; font-weight: 700; color: #334155; font-size: 1rem; line-height: 1.35;
+      }
+      .fab-roster .ak-roster-label {
+        display: block; font-size: 0.72rem; font-weight: 800; letter-spacing: 0.06em;
+        text-transform: uppercase; color: #64748b; margin-bottom: 2px;
+      }
+      .fab-actions, .fab-prod-card .ak-team-actions {
+        display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 2px;
+      }
+      .fab-actions .btn-touch, .fab-prod-card .ak-team-actions .btn-touch {
+        min-height: 56px; padding: 8px 10px; font-size: 14px; font-weight: 800;
+        line-height: 1.15; white-space: normal; border-radius: 12px;
+      }
+      .btn-touch--start-work {
+        background: #15803d; border-color: #15803d; color: #fff;
+        font-size: 1.1rem !important; min-height: 60px !important;
+        box-shadow: 0 4px 12px rgba(21, 128, 61, 0.28);
+      }
+      .btn-touch--employee-out { background: #fff7ed; border-color: #fdba74; color: #9a3412; }
+      .btn-touch--bulkhead { background: #0f766e; border-color: #0f766e; color: #fff; }
+      .btn-touch--downtime { background: #f5f3ff; border-color: #8b5cf6; color: #5b21b6; }
+      .btn-touch--qa-qc { background: #fef2f2; border-color: #dc2626; color: #b91c1c; }
+      #fabSimplifiedRoot .ak-empty {
+        margin-top: 16px; border-radius: 14px; padding: 16px;
+        border: 1px dashed #cbd5e1; background: #f8fafc; color: #64748b; font-weight: 700;
+      }
       .lang-bar { margin-left: auto; }
-      @media (max-width: 640px) { .wk-grid { grid-template-columns: 1fr; } }
+      @media (max-width: 900px) {
+        .fab-card-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); }
+      }
+      @media (max-width: 640px) {
+        .wk-grid { grid-template-columns: 1fr; }
+        .fab-actions, .fab-prod-card .ak-team-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        .fab-metrics, .fab-prod-card .ak-metrics { grid-template-columns: 1fr 1fr; }
+      }
+      @media (max-width: 400px) {
+        .fab-actions, .fab-prod-card .ak-team-actions { grid-template-columns: 1fr; }
+      }
     </style>
   </head>
   <body class="scan-kiosk">
@@ -250,7 +522,60 @@
           <button id="logoutBtn" type="button" class="btn-secondary">Exit Kiosk</button>
         </div>
       </header>
-      <section class="kiosk-card scan-panel">
+      <!-- Simplified Fabrication workflow (Assembly-style progressive steps). -->
+      <section class="kiosk-card scan-panel" id="fabSimplifiedRoot" hidden>
+        <div class="scan-panel-head">
+          <h2 id="fabWorkflowTitle">Fabrication — Scan Tank</h2>
+          <p id="fabWorkflowSub">Scan or enter a tank number. No team barcode required.</p>
+        </div>
+        <input id="fabScannerTrap" type="text" class="scanner-trap-input" tabindex="0" inputmode="none" autocomplete="off" readonly aria-label="Scanner" />
+        <form id="fabScanForm" class="scan-input-row" autocomplete="off">
+          <label for="fabManualBarcodeInput">Manual entry / scan</label>
+          <div class="scan-input-wrap scan-input-wrap--scanner">
+            <input id="fabManualBarcodeInput" type="text" inputmode="text" enterkeyhint="done" placeholder="Scan or enter tank number" autocomplete="off" />
+            <button id="fabScanButton" type="button" class="scan-submit-btn">Scan</button>
+          </div>
+        </form>
+        <p id="fabScanWarning" class="scan-warning" role="alert" hidden></p>
+
+        <!-- Step 2+: tank confirmed (read-only) -->
+        <div id="fabTankInfo" class="fab-tank-info" hidden>
+          <span class="fab-tank-info-label">Tank</span>
+          <strong id="fabTankInfoValue" class="fab-tank-info-value">—</strong>
+        </div>
+
+        <!-- Step 2: piece selection (after valid tank) -->
+        <div id="fabPieceStep" class="fab-assign-panel ak-select-panel" hidden>
+          <label for="fabPieceSelect">Select Piece</label>
+          <div class="fab-assign-row ak-select-row">
+            <select id="fabPieceSelect" aria-label="Select Piece">
+              <option value="">Select piece…</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Step 3: employees (only after piece selected) -->
+        <div id="fabEmployeeStep" class="fab-assign-panel ak-select-panel" hidden>
+          <label for="fabEmployeeSelect">Select Employees</label>
+          <div class="fab-assign-row ak-select-row">
+            <select id="fabEmployeeSelect" aria-label="Select Employees">
+              <option value="">Add employee…</option>
+            </select>
+            <button type="button" class="btn-secondary btn-touch" id="btnFabAddEmployee">Add</button>
+          </div>
+          <div id="fabEmployeeChips" class="fab-employee-chips ak-team-badges" aria-live="polite"></div>
+          <p id="fabEmployeesEmpty" class="fab-hint ak-hint" hidden>No eligible Fabrication employees. Ask a manager to assign shop Fabrication.</p>
+          <button type="button" class="btn-primary btn-touch" id="btnFabConfirm" disabled>CONFIRM EMPLOYEES</button>
+          <p class="fab-hint ak-hint">Confirm does not start labor. Press START on the production card when ready.</p>
+        </div>
+
+        <div id="fabDomeInstallPanel" class="dome-install-panel" hidden></div>
+        <div id="fabProductionCards" class="ak-team-grid fab-card-grid" aria-live="polite"></div>
+        <div id="fabCardsEmpty" class="ak-empty" hidden>No Fabrication production yet. Scan a tank to begin.</div>
+      </section>
+
+      <!-- Legacy winding workflow (team + phases). Hidden when fab_simplified. -->
+      <section class="kiosk-card scan-panel" id="legacyWindingRoot">
         <div class="scan-panel-head">
           <h2 id="workflowTitle" data-i18n="kiosk.scanTeam">Scan team barcode</h2>
           <p id="workflowSub">Scan TEAM, tank, then phase. Touch buttons match barcodes.</p>
@@ -265,7 +590,7 @@
         </form>
         <p id="scanWarning" class="scan-warning" role="alert" hidden></p>
         <div id="assignmentBanner" class="wk-assignment" role="status" hidden>
-          <span class="wk-assignment-label">Assigned Team</span>
+          <span class="wk-assignment-label" id="assignmentLabel">Assigned Team</span>
           <strong id="assignmentTeam" class="wk-assignment-team">—</strong>
         </div>
         <div id="finishBanner" class="finish-success-banner" role="status" hidden>
@@ -277,11 +602,11 @@
         </div>
         <div id="domeInstallPanel" class="dome-install-panel" hidden></div>
         <div class="wk-grid">
-          <div class="wk-item"><p class="wk-label">Team</p><p id="valTeam" class="wk-value">—</p></div>
+          <div class="wk-item"><p class="wk-label" id="labelTeam">Team</p><p id="valTeam" class="wk-value">—</p></div>
           <div class="wk-item"><p class="wk-label">Tank</p><p id="valTank" class="wk-value">—</p></div>
-          <div class="wk-item"><p class="wk-label">Current Phase</p><p id="valPhase" class="wk-value">—</p></div>
+          <div class="wk-item"><p class="wk-label" id="labelPhase">Current Phase</p><p id="valPhase" class="wk-value">—</p></div>
           <div class="wk-item"><p class="wk-label">Status</p><p id="valStatus" class="wk-value wk-value--idle">Idle</p></div>
-          <div class="wk-item"><p class="wk-label">Current Phase Time</p><p id="valElapsed" class="wk-value">—</p></div>
+          <div class="wk-item"><p class="wk-label" id="labelElapsed">Current Phase Time</p><p id="valElapsed" class="wk-value">—</p></div>
           <div class="wk-item"><p class="wk-label">Tank Total Running Time</p><p id="valTankTotal" class="wk-value">—</p></div>
           <div class="wk-item"><p class="wk-label">Piece</p><p id="valPiece" class="wk-value">—</p></div>
         </div>
@@ -323,6 +648,7 @@
           <button type="button" class="btn-secondary btn-touch btn-touch--employee-out" id="btnEmployeeOut">Employee Out</button>
           <button type="button" class="btn-secondary btn-touch" id="btnOpenNotes" data-i18n="kiosk.notes">Notes</button>
           <button type="button" class="btn-secondary btn-touch" id="btnShowPhases" data-i18n="kiosk.changePhase">Change Phase</button>
+          <button type="button" class="btn-secondary btn-touch" id="btnFabManageEmployees" hidden>Manage Employees</button>
         </div>
       </section>
       <section class="kiosk-card selection-panel" id="phasePanel" hidden>
@@ -475,7 +801,7 @@
       </div>
     </div>
     <script src="/i18n.js"></script>
-    <script src="/dome-i18n.js?v=15"></script>
-    <script src="/machine-kiosk.js?v=26"></script>
+    <script src="/dome-i18n.js?v=25"></script>
+    <script src="/machine-kiosk.js?v=28"></script>
   </body>
 </html>

@@ -1,5 +1,12 @@
 'use strict';
 
+const {
+  createFabWorkflowCompat,
+  isInternalFabTeamBarcode,
+  sessionWorkflowKind,
+  FAB_WORKFLOW_LABEL,
+} = require('./fab-workflow-compat');
+
 /** Winding Machine Phase 1 — phases, alerts, sessions. */
 const WINDING_PHASES = [
   { code: 'PREP_CLEANUP', label: 'Prep/Clean up', barcode: 'PHASE:PREP_CLEANUP' },
@@ -12,6 +19,8 @@ const WINDING_PHASES = [
   { code: 'LINER', label: 'Liner', barcode: 'PHASE:LINER' },
   { code: 'CORRECTIONS', label: 'Corrections', barcode: 'PHASE:CORRECTIONS' },
   { code: 'SPACER_GLASS', label: 'Spacer Glass', barcode: 'PHASE:SPACER_GLASS' },
+  // Simplified Fabrication workflow (feature-flagged per machine). Counts toward tank total.
+  { code: 'FAB_PRODUCTION', label: 'Fabrication Production', barcode: 'PHASE:FAB_PRODUCTION' },
   { code: 'PART_COMPLETE', label: 'Part Complete', barcode: 'PHASE:PART_COMPLETE', completes: true },
   { code: 'PIECE_COMPLETE', label: 'Piece Complete', barcode: 'PHASE:PIECE_COMPLETE', piece_complete: true },
   { code: 'TANK_COMPLETE', label: 'Tank Complete', barcode: 'PHASE:TANK_COMPLETE', completes: true },
@@ -28,6 +37,7 @@ const TANK_TOTAL_RUNNING_PHASE_CODES = new Set([
   'LINER',
   'CORRECTIONS',
   'SPACER_GLASS',
+  'FAB_PRODUCTION',
 ]);
 
 function isTankTotalRunningPhaseCode(code) {
@@ -224,6 +234,13 @@ function mapMachineForClient(row) {
     .trim()
     .toLowerCase();
   const workflow = normalizeMachineWorkflow(row.workflow);
+  // Fabrication workflow only applies to Winding (FAB) machines; stored in machines.fab_simplified.
+  const fabWorkflow =
+    workflow === MACHINE_WORKFLOWS.WINDING
+      ? Number(row.fab_simplified) === 1
+        ? 'simplified'
+        : 'phase'
+      : null;
   return {
     id: Number(row.id),
     name: displayMachineName(row.name),
@@ -233,6 +250,8 @@ function mapMachineForClient(row) {
     active: Number(row.active) !== 0,
     workflow,
     workflow_label: machineWorkflowLabel(workflow),
+    fab_workflow: fabWorkflow,
+    fab_workflow_label: fabWorkflow ? FAB_WORKFLOW_LABEL[fabWorkflow] : null,
   };
 }
 
@@ -269,6 +288,7 @@ function createPhase1ProductionLogic(deps) {
   const TANK_NOT_FOUND_MESSAGE =
     deps.tankNotFoundMessage || 'Tank not found. Please contact your supervisor.';
 
+  const fabCompat = createFabWorkflowCompat(pool);
   const { createTeamMembershipAndLabor } = require('./team-membership-labor');
   let membershipApi = null;
   function getMembershipApi() {
@@ -501,15 +521,19 @@ function createPhase1ProductionLogic(deps) {
       pieceClause = ' AND COALESCE(ms.piece_number, 1) = $' + params.length;
     }
 
-    const { rows } = await pool.query(
+    const { rows: allRows } = await pool.query(
       'SELECT ms.id, ms.activity_code, ms.activity_name, ms.status, ms.started_at, ms.stopped_at, ms.finished_at, ms.notes,\n' +
-        '              ms.piece_number, ms.piece_id\n' +
+        '              ms.piece_number, ms.piece_id, t.barcode AS team_barcode, t.name AS team_name\n' +
         '       FROM machine_sessions ms\n' +
+        '       LEFT JOIN teams t ON t.id = ms.team_id\n' +
         '       WHERE ms.tank_id = $1' +
         pieceClause +
         '\n       ORDER BY ms.started_at ASC, ms.id ASC',
       params
     );
+    // Optional Fabrication-workflow filter ('phase' | 'simplified'); default = all sessions (unchanged).
+    const wfFilter = opts.workflow === 'phase' || opts.workflow === 'simplified' ? opts.workflow : null;
+    const rows = wfFilter ? allRows.filter((r) => sessionWorkflowKind(r) === wfFilter) : allRows;
     let noteRows = [];
     try {
       const noteParams = [tid];
@@ -530,7 +554,16 @@ function createPhase1ProductionLogic(deps) {
     } catch (_err) {
       noteRows = [];
     }
-    const productionPhases = WINDING_PHASES.filter((p) => !p.completes && !p.piece_complete);
+    // Include FAB_PRODUCTION only when this tank has simplified FAB sessions —
+    // keeps legacy tank phase summaries / reports visually unchanged.
+    const hasFabProductionSessions = rows.some(
+      (r) => String(r.activity_code || '').trim().toUpperCase() === 'FAB_PRODUCTION'
+    );
+    const productionPhases = WINDING_PHASES.filter((p) => {
+      if (p.completes || p.piece_complete) return false;
+      if (p.code === 'FAB_PRODUCTION' && !hasFabProductionSessions) return false;
+      return true;
+    });
     const sessionsByCode = new Map();
     for (const p of productionPhases) sessionsByCode.set(p.code, []);
     for (const row of rows) {
@@ -636,7 +669,6 @@ function createPhase1ProductionLogic(deps) {
     }
 
     const selectedPiece = pieces.find((p) => Number(p.piece_number) === Number(selectedPieceNumber)) || null;
-    const productionPhases = WINDING_PHASES.filter((p) => !p.completes && !p.piece_complete);
 
     let phase_summaries = [];
     let sessions = [];
@@ -654,6 +686,14 @@ function createPhase1ProductionLogic(deps) {
          ORDER BY ms.started_at ASC, ms.id ASC`,
         [tid, selectedPieceNumber]
       );
+      const hasFabProductionSessions = rows.some(
+        (r) => String(r.activity_code || '').trim().toUpperCase() === 'FAB_PRODUCTION'
+      );
+      const productionPhases = WINDING_PHASES.filter((p) => {
+        if (p.completes || p.piece_complete) return false;
+        if (p.code === 'FAB_PRODUCTION' && !hasFabProductionSessions) return false;
+        return true;
+      });
 
       const sessionsByCode = new Map();
       for (const p of productionPhases) sessionsByCode.set(p.code, []);
@@ -1183,6 +1223,13 @@ function createPhase1ProductionLogic(deps) {
     );
   }
 
+  function displayFabTeamName(name, barcode) {
+    const bc = String(barcode || '').trim().toUpperCase();
+    const nm = String(name || '').trim();
+    if (bc.startsWith('FAB-INTERNAL-') || /^FAB Internal/i.test(nm)) return 'Fabrication';
+    return nm || null;
+  }
+
   async function mapSession(row) {
     if (!row) return null;
     const elapsedMs = sessionElapsedMs(row);
@@ -1192,7 +1239,7 @@ function createPhase1ProductionLogic(deps) {
       machine_name: displayMachineName(row.machine_name),
       machine_code: row.machine_code,
       team_id: Number(row.team_id),
-      team_name: row.team_name,
+      team_name: displayFabTeamName(row.team_name, row.team_barcode),
       team_barcode: row.team_barcode,
       tank_id: Number(row.tank_id),
       tank_number: row.tank_number,
@@ -1385,7 +1432,9 @@ function createPhase1ProductionLogic(deps) {
   async function fetchManagedMachines(opts = {}) {
     const includeInactive = opts.includeInactive !== false;
     const { rows } = await pool.query(
-      `SELECT id, name, code, barcode, kiosk_slug, sort_order, active, active_tank_id, workflow
+      // fab_simplified is read via to_jsonb so this list still loads before the additive column exists.
+      `SELECT id, name, code, barcode, kiosk_slug, sort_order, active, active_tank_id, workflow,
+              COALESCE(NULLIF(to_jsonb(machines)->>'fab_simplified', '')::int, 0) AS fab_simplified
        FROM machines
        WHERE NOT (
          UPPER(TRIM(COALESCE(code, ''))) LIKE 'WS-%'
@@ -1663,8 +1712,139 @@ function createPhase1ProductionLogic(deps) {
       };
     }
 
+    // Cross-workflow guards (Phase-Based <-> Simplified share tanks, pieces and employees).
+    {
+      const staged = await fabCompat.findActiveWorkersOnPiece(pool, tankRow.id, pieceNum, machine.id);
+      if (staged) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'piece_in_use',
+            message: `Piece ${pieceNum} is currently assigned to employees on ${displayMachineName(staged.machine_name) || 'another Fabrication machine'}. End Shift or release it there first.`,
+            conflicting_machine: displayMachineName(staged.machine_name),
+            piece_number: pieceNum,
+          },
+        };
+      }
+      if (!isInternalFabTeamBarcode(team.barcode)) {
+        const busy = await fabCompat.findSimplifiedWorkerConflictsForTeam(pool, team.id);
+        if (busy.length) {
+          const b = busy[0];
+          return {
+            ok: false,
+            status: 409,
+            body: {
+              ok: false,
+              error: 'employee_busy',
+              message: `${b.employee_name} is already assigned in Simplified Fabrication on tank ${b.tank_number} piece ${b.piece_number}. Release that assignment first.`,
+              employee_name: b.employee_name,
+            },
+          };
+        }
+      }
+    }
+
     const ts = nowIso();
-    await pool.query(
+    // Atomic claim: serialise concurrent starts across Phase-Based and Simplified kiosks using
+    // fixed-order advisory locks (piece first, then sorted employee ids) and re-check all
+    // cross-workflow conflicts inside the transaction before writing.
+    const claim = await pool.connect();
+    let insertRes;
+    try {
+      await claim.query('BEGIN');
+      await claim.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+        `fab_piece:${Number(tankRow.id)}:${Number(pieceNum)}`,
+      ]);
+      if (!isInternalFabTeamBarcode(team.barcode)) {
+        const { rows: teamMemRows } = await claim.query(
+          `SELECT DISTINCT employee_id
+           FROM employee_team_memberships
+           WHERE team_id = $1 AND left_at IS NULL AND employee_id IS NOT NULL
+           ORDER BY employee_id ASC`,
+          [Number(team.id)]
+        );
+        for (const tmRow of teamMemRows) {
+          await claim.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+            `fab_emp:${Number(tmRow.employee_id)}`,
+          ]);
+        }
+      }
+      const raced = await claim.query(
+        `SELECT ms.machine_id, t.name AS team_name, m.name AS machine_name
+         FROM machine_sessions ms
+         JOIN teams t ON t.id = ms.team_id
+         JOIN machines m ON m.id = ms.machine_id
+         WHERE ms.tank_id = $1 AND COALESCE(ms.piece_number, 1) = $2 AND ms.status IN ('running', 'stopped')
+         ORDER BY ms.started_at DESC LIMIT 1`,
+        [tankRow.id, pieceNum]
+      );
+      if (raced.rows[0]) {
+        await claim.query('ROLLBACK');
+        const same = Number(raced.rows[0].machine_id) === Number(machine.id);
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: same ? 'session_active' : 'piece_in_use',
+            message: same
+              ? `Piece ${pieceNum} already has an active session on this machine. Scan a phase to continue.`
+              : `Piece ${pieceNum} is currently being worked on by ${raced.rows[0].team_name || 'another team'} / ${displayMachineName(raced.rows[0].machine_name) || 'another winder'}.`,
+            piece_number: pieceNum,
+          },
+        };
+      }
+      await fabCompat.releaseCarryOverWorkers(claim, {
+        tankId: tankRow.id,
+        pieceNumber: pieceNum,
+        exceptMachineId: machine.id,
+      });
+      const stagedInClaim = await fabCompat.findActiveWorkersOnPiece(claim, tankRow.id, pieceNum, machine.id);
+      if (stagedInClaim) {
+        await claim.query('ROLLBACK');
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'piece_in_use',
+            message: `Piece ${pieceNum} is currently assigned to employees on ${displayMachineName(stagedInClaim.machine_name) || 'another Fabrication machine'}. End Shift or release it there first.`,
+            conflicting_machine: displayMachineName(stagedInClaim.machine_name),
+            piece_number: pieceNum,
+          },
+        };
+      }
+      if (!isInternalFabTeamBarcode(team.barcode)) {
+        const busyInClaim = await fabCompat.findSimplifiedWorkerConflictsForTeam(claim, team.id);
+        if (busyInClaim.length) {
+          const b = busyInClaim[0];
+          await claim.query('ROLLBACK');
+          return {
+            ok: false,
+            status: 409,
+            body: {
+              ok: false,
+              error: 'employee_busy',
+              message: `${b.employee_name} is already assigned in Simplified Fabrication on tank ${b.tank_number} piece ${b.piece_number}. Release that assignment first.`,
+              employee_name: b.employee_name,
+            },
+          };
+        }
+        const teamIdsForCarry = (
+          await claim.query(
+            `SELECT DISTINCT employee_id
+             FROM employee_team_memberships
+             WHERE team_id = $1 AND left_at IS NULL AND employee_id IS NOT NULL`,
+            [Number(team.id)]
+          )
+        ).rows.map((r) => Number(r.employee_id));
+        if (teamIdsForCarry.length) {
+          await fabCompat.releaseCarryOverWorkers(claim, { employeeIds: teamIdsForCarry });
+        }
+      }
+    await claim.query(
       `UPDATE tanks
        SET status = CASE
              WHEN LOWER(TRIM(COALESCE(status, ''))) = 'rework_required' THEN status
@@ -1683,7 +1863,7 @@ function createPhase1ProductionLogic(deps) {
       [team.id, phase.code, phase.label, machine.id, ts, pieceNum, tankRow.id]
     );
     // Rework may reopen a previously completed piece for correction without deleting session history.
-    await pool.query(
+    await claim.query(
       `UPDATE tank_pieces
        SET status = CASE
              WHEN $5::boolean AND status = 'completed' THEN 'in_progress'
@@ -1697,13 +1877,20 @@ function createPhase1ProductionLogic(deps) {
        WHERE id = $4`,
       [ts, machine.id, team.id, pieceId, reworkAllowed]
     );
-    const insertRes = await pool.query(
+    insertRes = await claim.query(
       `INSERT INTO machine_sessions
          (machine_id, team_id, tank_id, activity_code, activity_name, status, started_at, created_at, updated_at, piece_number, piece_id, notes)
        VALUES ($1,$2,$3,$4,$5,'running',$6::timestamptz,$6::timestamptz,$6::timestamptz,$7,$8,$9)
        RETURNING id`,
       [machine.id, team.id, tankRow.id, phase.code, phase.label, ts, pieceNum, pieceId, notes || null]
     );
+      await claim.query('COMMIT');
+    } catch (claimErr) {
+      await claim.query('ROLLBACK').catch(() => {});
+      throw claimErr;
+    } finally {
+      claim.release();
+    }
     const sessionId = insertRes.rows[0] ? Number(insertRes.rows[0].id) : null;
     if (sessionId) await snapshotSessionTeamMembers(sessionId, team.id);
     await setMachineActiveTank(machine.id, tankRow.id);
@@ -1848,6 +2035,27 @@ function createPhase1ProductionLogic(deps) {
     await pool.query(
       `UPDATE machine_sessions SET status = 'finished', finished_at = $1::timestamptz, updated_at = $2::timestamptz WHERE id = $3`,
       [endTs, ts, session.id]
+    );
+    // Close simplified FAB worker intervals for this piece (never DELETE — left_at only).
+    // Optional table: a missing fab_tank_workers must never block a legacy Piece Complete.
+    await fabCompat.optionalQuery(
+      pool,
+      `UPDATE fab_tank_workers
+       SET left_at = $1::timestamptz, status = 'left', updated_at = NOW()
+       WHERE tank_id = $2 AND piece_number = $3 AND machine_id = $4 AND left_at IS NULL`,
+      [ts, session.tank_id, pieceNum, machine.id]
+    );
+    await fabCompat.optionalQuery(
+      pool,
+      `UPDATE employee_team_memberships
+       SET left_at = $1::timestamptz, reason = COALESCE(reason, 'piece_complete')
+       WHERE team_id = $2 AND left_at IS NULL AND source = 'fab_kiosk'
+         AND NOT EXISTS (
+           SELECT 1 FROM fab_tank_workers w
+           WHERE w.machine_id = $3 AND w.employee_id = employee_team_memberships.employee_id
+             AND w.left_at IS NULL AND w.session_id IS NOT NULL
+         )`,
+      [ts, session.team_id, machine.id]
     );
     await pool.query(
       `UPDATE tank_pieces
@@ -3433,6 +3641,76 @@ function createPhase1ProductionLogic(deps) {
   }
 
   /**
+   * Card/piece-scoped Break / Lunch (simplified FAB): pause only the selected tank+piece.
+   */
+  async function pauseSelectedSession(machine, pauseRaw, opts = {}) {
+    const pauseDef = resolvePauseReason(pauseRaw);
+    if (!pauseDef) {
+      return { ok: false, status: 400, body: { ok: false, error: 'validation', message: 'Unknown pause barcode.' } };
+    }
+    const openRows = await getOpenSessionsForMachine(machine.id);
+    const tankId = opts.tank_id != null ? Number(opts.tank_id) : null;
+    const tankNorm = opts.tank_number ? normalizeTankNumber(opts.tank_number) : '';
+    const pieceNum = opts.piece_number != null ? Number(opts.piece_number) : null;
+    let target = null;
+    if (Number.isInteger(tankId) && tankId > 0 && pieceNum != null) {
+      target = openRows.find(
+        (r) => Number(r.tank_id) === tankId && Number(r.piece_number || 1) === pieceNum
+      ) || null;
+    } else if (tankNorm && pieceNum != null) {
+      target =
+        openRows.find(
+          (r) =>
+            String(r.tank_number || '').toUpperCase() === tankNorm &&
+            Number(r.piece_number || 1) === pieceNum
+        ) || null;
+    }
+    if (!target) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          error: 'no_session',
+          message: 'No active session on this production card to pause.',
+        },
+      };
+    }
+    const label = pauseDef.label || 'Break';
+    const ts = nowIso();
+    await withTransaction(async (client) => {
+      await closeOpenDowntimeIntervalsForSession(target.id, ts, client);
+      await stopSessionForWait(target, ts, pauseDef.stop_reason, client);
+    });
+    await setMachineActiveTank(machine.id, target.tank_id);
+    const refreshed = await getOpenSessionsForMachine(machine.id);
+    const sessions = [];
+    for (const row of refreshed) sessions.push(await mapSession(row));
+    const mapped = sessions.find((s) => Number(s.id) === Number(target.id)) || null;
+    const piece = Number(target.piece_number) || pieceNum || 1;
+    return {
+      ok: true,
+      body: {
+        ok: true,
+        action: 'pause',
+        card_scoped: true,
+        winder_level: false,
+        pause_reason: pauseDef.stop_reason,
+        pause_label: label,
+        tank_id: Number(target.tank_id),
+        tank_number: target.tank_number,
+        piece_number: piece,
+        tank_count: 1,
+        tank_numbers: [target.tank_number],
+        sessions,
+        session: mapped,
+        confirmation_line: `${label} — Tank ${target.tank_number} · Piece ${piece}.`,
+        message: `${label} applied to Tank ${target.tank_number} · Piece ${piece} only.`,
+      },
+    };
+  }
+
+  /**
    * Tank-specific Downtime: pause only the selected tank's open session.
    */
   async function pauseDowntimeSession(machine, opts = {}) {
@@ -3846,6 +4124,16 @@ function createPhase1ProductionLogic(deps) {
           [ts, teamIdForClose]
         );
       }
+      // Close simplified FAB worker intervals on this machine (never DELETE).
+      // OPTIONAL step: runs under a SAVEPOINT so a missing fab_tank_workers table can never
+      // abort this transaction and silently break End Shift on a phase-based kiosk.
+      await fabCompat.optionalQuery(
+        client,
+        `UPDATE fab_tank_workers
+         SET left_at = $1::timestamptz, status = 'left', updated_at = NOW()
+         WHERE machine_id = $2 AND left_at IS NULL`,
+        [ts, Number(machine.id)]
+      );
       await client.query(
         `UPDATE machines SET assigned_team_id = NULL, assigned_team_day = NULL, assigned_team_at = NULL, active_tank_id = NULL WHERE id = $1`,
         [Number(machine.id)]
@@ -4140,7 +4428,7 @@ function createPhase1ProductionLogic(deps) {
     const tid = Number(tankId);
     if (!Number.isInteger(tid) || tid <= 0) return null;
     const { rows: sessionRows } = await pool.query(
-      `SELECT ms.*, t.name AS team_name, tk.tank_number, m.name AS machine_name
+      `SELECT ms.*, t.name AS team_name, t.barcode AS team_barcode, tk.tank_number, m.name AS machine_name
        FROM machine_sessions ms
        JOIN teams t ON t.id = ms.team_id
        JOIN tanks tk ON tk.id = ms.tank_id
@@ -4167,6 +4455,7 @@ function createPhase1ProductionLogic(deps) {
         hours_per_phase: [],
         hours_per_team: [],
         hours_per_piece: [],
+        fab_workflow_breakdown: null,
       };
     }
 
@@ -4204,7 +4493,8 @@ function createPhase1ProductionLogic(deps) {
       const phaseGroup = phaseMap.get(phaseKey);
       phaseGroup.sessions.push({
         id: Number(row.id),
-        team_name: row.team_name,
+        workflow: sessionWorkflowKind(row),
+        team_name: displayFabTeamName(row.team_name, row.team_barcode),
         machine_name: displayMachineName(row.machine_name),
         phase_name: row.activity_name,
         phase_code: row.activity_code,
@@ -4273,6 +4563,25 @@ function createPhase1ProductionLogic(deps) {
       console.warn('[fetchTankProductionLabor] membership labor:', err.message);
     }
 
+    // Phase groups split by Fabrication workflow (Phase-Based vs Simplified) for the Tank Report.
+    const elapsedBySession = new Map(sessionRows.map((r) => [Number(r.id), sessionElapsedMs(r)]));
+    const phasesForWorkflow = (kind) =>
+      phases
+        .map((g) => {
+          const sessions = g.sessions.filter((s) => s.workflow === kind);
+          if (!sessions.length) return null;
+          return {
+            ...g,
+            sessions,
+            phase_total_hours: roundHours2(sessions.reduce((s, x) => s + (Number(x.duration_hours) || 0), 0)),
+            phase_total_cost: roundMoney(sessions.reduce((s, x) => s + (Number(x.total_estimated_cost) || 0), 0)),
+            phase_total_duration_ms: sessions.reduce((s, x) => s + (elapsedBySession.get(Number(x.id)) || 0), 0),
+          };
+        })
+        .filter(Boolean);
+    const phase_time_summary_phase = await fetchTankPhaseTimeSummary(tid, { workflow: 'phase' });
+    const phase_time_summary_simplified = await fetchTankPhaseTimeSummary(tid, { workflow: 'simplified' });
+
     return {
       total_hours: membershipLabor ? membershipLabor.total_labor_hours : roundHours2(totalHours),
       total_labor_hours: membershipLabor ? membershipLabor.total_labor_hours : roundHours2(totalHours),
@@ -4312,6 +4621,13 @@ function createPhase1ProductionLogic(deps) {
               running_display: formatDurationSummary(Math.round(hours * 3600000)),
             })),
       labor_source: membershipLabor ? 'membership_history' : 'session_snapshot',
+      // Fabrication workflow breakdown: Phase-Based (existing phase table) vs Simplified (by piece).
+      fab_workflow_breakdown: membershipLabor ? membershipLabor.fab_workflow_breakdown || null : null,
+      phases_by_workflow: { phase: phasesForWorkflow('phase'), simplified: phasesForWorkflow('simplified') },
+      phase_time_summary_by_workflow: {
+        phase: phase_time_summary_phase,
+        simplified: phase_time_summary_simplified,
+      },
     };
   }
 
@@ -4506,9 +4822,11 @@ function createPhase1ProductionLogic(deps) {
     changePhase,
     finishSession,
     pauseSession,
+    pauseSelectedSession,
     pauseDowntimeSession,
     resumeSession,
     resumeSelectedSession,
+    stopSessionForWait,
     endShiftSession,
     repairEndShiftClearedRework,
     ensurePersistentReworkStatus,

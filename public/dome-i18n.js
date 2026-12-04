@@ -268,6 +268,7 @@
     'di.event.edited': 'Edited',
     'di.event.install_started': 'Install started',
     'di.event.installed': 'Installed',
+    'di.event.manual_install': 'Installed manually (manager)',
     'di.event.install_cancelled': 'Install cancelled',
     'di.event.stopped': 'Stopped',
     'di.event.employee_joined': 'Employee joined',
@@ -302,7 +303,7 @@
     'dome.ok.fabricators_updated': 'Fabricators updated for Dome {dome}.',
     'dome.ok.employee_out': '{name} marked out for today.',
     'dome.ok.dome_install_started': 'Dome Install started — Dome {dome} on Tank {tank}.',
-    'dome.ok.dome_install_finished': 'Dome {dome} installed on Tank {tank}. Tank status: Dome Installed.',
+    'dome.ok.dome_install_finished': 'Dome {dome} installed on Tank {tank}.',
     'dome.ok.dome_install_finished_fab':
       'Dome {dome} installed on Tank {tank} Piece {piece}. Ready for next FAB phase — tank stays selected.',
     'dome.ok.dome_install_cancelled': 'Dome Install cancelled. Dome {dome} is back in available inventory.',
@@ -648,6 +649,7 @@
     'di.event.edited': 'Editado',
     'di.event.install_started': 'Instalación iniciada',
     'di.event.installed': 'Instalado',
+    'di.event.manual_install': 'Instalado manualmente (gerente)',
     'di.event.install_cancelled': 'Instalación cancelada',
     'di.event.stopped': 'Detenido',
     'di.event.employee_joined': 'Empleado se unió',
@@ -682,7 +684,7 @@
     'dome.ok.fabricators_updated': 'Fabricadores actualizados para el Domo {dome}.',
     'dome.ok.employee_out': '{name} marcado como fuera por hoy.',
     'dome.ok.dome_install_started': 'Instalación iniciada — Domo {dome} en el Tanque {tank}.',
-    'dome.ok.dome_install_finished': 'Domo {dome} instalado en el Tanque {tank}. Estado del tanque: Domo Instalado.',
+    'dome.ok.dome_install_finished': 'Domo {dome} instalado en el Tanque {tank}.',
     'dome.ok.dome_install_finished_fab':
       'Domo {dome} instalado en el Tanque {tank} Pieza {piece}. Listo para la siguiente fase FAB — el tanque permanece seleccionado.',
     'dome.ok.dome_install_cancelled': 'Instalación cancelada. El Domo {dome} regresó al inventario disponible.',

@@ -71,6 +71,43 @@ function workflowBadgeHtml(m) {
   return `<span class="${cls}">${escapeHtml(label)}</span>`;
 }
 
+const FAB_WORKFLOW_OPTIONS = [
+  { value: 'phase', label: 'Phase-Based Fabrication' },
+  { value: 'simplified', label: 'Simplified Fabrication' },
+];
+
+/**
+ * Fabrication workflow selector — Winding (FAB) machines only, and ONLY when the server reports the
+ * internal selector flag (FAB_WORKFLOW_SELECTOR=1). Normal customer use never sees it.
+ */
+let fabSelectorEnabled = false;
+function fabWorkflowSelectHtml(m) {
+  if (!fabSelectorEnabled) return '';
+  if (String(m.workflow || 'winding').toLowerCase() !== 'winding') return '';
+  const cur = m.fab_workflow === 'simplified' ? 'simplified' : 'phase';
+  const opts = FAB_WORKFLOW_OPTIONS.map(
+    (o) => `<option value="${o.value}"${o.value === cur ? ' selected' : ''}>${escapeHtml(o.label)}</option>`
+  ).join('');
+  return `<div class="ma-fab-workflow-wrap" style="margin-top:6px">
+    <select class="ma-fab-workflow" data-original="${cur}" aria-label="Fabrication workflow">${opts}</select>
+  </div>`;
+}
+
+function blockersText(blockers) {
+  const list = Array.isArray(blockers) ? blockers : [];
+  if (!list.length) return '';
+  return ' ' + list.map((b) => b.message).join(' ');
+}
+
+function syncNewMachineFabField() {
+  const wf = document.getElementById('newMachineWorkflow');
+  const field = document.getElementById('newMachineFabWorkflowField');
+  if (!field) return;
+  field.hidden = !(fabSelectorEnabled && wf && String(wf.value || 'winding') === 'winding');
+  // .field has its own display rule that would otherwise win over the hidden attribute.
+  field.style.display = field.hidden ? 'none' : '';
+}
+
 async function loadMachines() {
   const showInactive = showInactiveMachines && showInactiveMachines.checked;
   const q = showInactive ? '?show_inactive=1' : '?show_inactive=0';
@@ -79,6 +116,8 @@ async function loadMachines() {
     machinesBody.innerHTML = `<tr><td colspan="6" class="muted">${escapeHtml((data && data.message) || 'Load failed')}</td></tr>`;
     return;
   }
+  fabSelectorEnabled = Boolean(data.fab_workflow_selector);
+  syncNewMachineFabField();
   const rows = data.machines || [];
   if (!rows.length) {
     machinesBody.innerHTML = `<tr><td colspan="6" class="muted">${
@@ -96,7 +135,7 @@ async function loadMachines() {
         <input class="ma-name" type="text" value="${escapeHtml(m.name)}" />
         ${inactive ? '<span class="ma-badge ma-badge--inactive">Inactive</span>' : ''}
       </td>
-      <td>${workflowBadgeHtml(m)}</td>
+      <td>${workflowBadgeHtml(m)}${fabWorkflowSelectHtml(m)}</td>
       <td><a class="ma-kiosk-link" href="${escapeHtml(m.kiosk_url)}" target="_blank" rel="noopener">${escapeHtml(
         m.kiosk_url
       )}</a></td>
@@ -118,16 +157,26 @@ machinesBody.addEventListener('click', async (e) => {
   if (saveBtn) {
     const row = saveBtn.closest('tr');
     const id = row.getAttribute('data-machine-id');
+    const payload = {
+      name: row.querySelector('.ma-name').value.trim(),
+      sort_order: Number(row.querySelector('.ma-sort').value) || 0,
+      active: row.querySelector('.ma-active').checked,
+    };
+    const fabSel = row.querySelector('.ma-fab-workflow');
+    // Only send the workflow when it actually changed (the server re-checks unresolved assignments).
+    if (fabSel && fabSel.value !== fabSel.getAttribute('data-original')) payload.fab_workflow = fabSel.value;
     const { res, data } = await api(`/api/manager/machine-areas/${id}`, {
       method: 'PUT',
-      body: JSON.stringify({
-        name: row.querySelector('.ma-name').value.trim(),
-        sort_order: Number(row.querySelector('.ma-sort').value) || 0,
-        active: row.querySelector('.ma-active').checked,
-      }),
+      body: JSON.stringify(payload),
     });
-    hint(res.ok ? 'Machine saved.' : (data && data.message) || 'Save failed.', !res.ok);
-    if (res.ok) void loadMachines();
+    if (res.ok) {
+      hint((data && data.message) || 'Machine saved.', false);
+      void loadMachines();
+    } else {
+      hint(((data && data.message) || 'Save failed.') + blockersText(data && data.blockers), true);
+      // Keep the saved workflow visible: revert the dropdown to what is stored.
+      if (fabSel) fabSel.value = fabSel.getAttribute('data-original') || 'phase';
+    }
     return;
   }
 
@@ -176,20 +225,29 @@ if (btnAddMachine) {
       hint('Machine name is required.', true);
       return;
     }
+    const fabEl = document.getElementById('newMachineFabWorkflow');
+    const body = { name, workflow };
+    if (fabSelectorEnabled && workflow === 'winding' && fabEl) body.fab_workflow = fabEl.value || 'phase';
     const { res, data } = await api('/api/manager/machine-areas', {
       method: 'POST',
-      body: JSON.stringify({ name, workflow }),
+      body: JSON.stringify(body),
     });
     if (res.ok && data.machine) {
       hint(`Machine added. Kiosk URL: ${data.machine.kiosk_url}`, false);
       document.getElementById('newMachineName').value = '';
       if (workflowEl) workflowEl.value = 'winding';
+      if (fabEl) fabEl.value = 'phase';
+      syncNewMachineFabField();
       void loadMachines();
       return;
     }
     hint((data && data.message) || 'Could not add machine.', true);
   });
 }
+
+const newMachineWorkflowEl = document.getElementById('newMachineWorkflow');
+if (newMachineWorkflowEl) newMachineWorkflowEl.addEventListener('change', syncNewMachineFabField);
+syncNewMachineFabField();
 
 if (logoutBtn) {
   logoutBtn.addEventListener('click', async () => {

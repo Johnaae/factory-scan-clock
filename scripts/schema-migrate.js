@@ -860,11 +860,109 @@ UPDATE machines SET workflow = 'winding' WHERE workflow = 'winding' OR name ILIK
   await ensureEmployeeShopsSchema(client, log);
   await ensureAssemblyDurationCorrectionsSchema(client, log);
   await ensureLaborHourCorrectionsSchema(client, log);
+  await ensureFabEmployeesSchema(client, log);
   await ensurePhase3DomeSchema(client, log);
   await ensurePhase3DomeSoftDelete(client, log);
   await ensurePhase3DomePieceInstall(client, log);
   await ensurePhase3BulkheadSchema(client, log);
   await ensurePhase3BulkheadSpecColumns(client, log);
+}
+
+/** Fabrication simplified workflow: fab_tank_workers + machines.fab_simplified (additive). */
+const FAB_EMPLOYEES_SQL = `
+ALTER TABLE machines
+  ADD COLUMN IF NOT EXISTS fab_simplified INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS fab_tank_workers (
+  id BIGSERIAL PRIMARY KEY,
+  tank_id BIGINT NOT NULL REFERENCES tanks(id) ON DELETE CASCADE,
+  machine_id BIGINT NOT NULL REFERENCES machines(id) ON DELETE CASCADE,
+  piece_number INTEGER NOT NULL CHECK (piece_number BETWEEN 1 AND 8),
+  employee_id BIGINT NOT NULL REFERENCES employees(id) ON DELETE RESTRICT,
+  status TEXT NOT NULL DEFAULT 'assigned'
+    CHECK (status IN ('assigned', 'left')),
+  assigned_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  left_at TIMESTAMPTZ,
+  session_id BIGINT REFERENCES machine_sessions(id) ON DELETE SET NULL,
+  assigned_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fab_tank_workers_open_tank_piece_emp
+  ON fab_tank_workers (tank_id, piece_number, employee_id)
+  WHERE left_at IS NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_fab_tank_workers_open_emp
+  ON fab_tank_workers (employee_id)
+  WHERE left_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_fab_tank_workers_machine
+  ON fab_tank_workers (machine_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_fab_tank_workers_tank
+  ON fab_tank_workers (tank_id, piece_number, status);
+
+ALTER TABLE fab_tank_workers
+  ADD COLUMN IF NOT EXISTS hourly_rate NUMERIC(10, 2);
+`;
+
+/** Last known outcome of the Fabrication employee schema pass (surfaced to managers). */
+const fabSchemaStatus = { ready: null, attempts: 0, last_error: null, checked_at: null };
+
+function getFabSchemaStatus() {
+  return { ...fabSchemaStatus };
+}
+
+/**
+ * The Fabrication employee schema is OPTIONAL for Phase-Based kiosks (every legacy code path
+ * treats a missing table as "no simplified workers"), so a failure here must not stop the app.
+ * It must also never fail silently: retry a few times, then log loudly. The simplified kiosk
+ * additionally self-heals at runtime (see phase1-fab-employees healFabSchema).
+ */
+async function ensureFabEmployeesSchema(client, log = console, opts = {}) {
+  const maxAttempts = Math.max(1, Number(opts.maxAttempts) || 3);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await client.query(FAB_EMPLOYEES_SQL);
+      const { rows } = await client.query(
+        `SELECT to_regclass('public.fab_tank_workers') AS t,
+                (SELECT COUNT(*)::int FROM information_schema.columns
+                  WHERE table_schema = 'public' AND table_name = 'machines'
+                    AND column_name = 'fab_simplified') AS c`
+      );
+      if (!rows[0] || !rows[0].t || Number(rows[0].c) !== 1) {
+        throw new Error('fab_tank_workers / machines.fab_simplified not present after migration');
+      }
+      fabSchemaStatus.ready = true;
+      fabSchemaStatus.attempts = attempt;
+      fabSchemaStatus.last_error = null;
+      fabSchemaStatus.checked_at = new Date().toISOString();
+      log.log('[migration] fab_tank_workers / machines.fab_simplified ready');
+      return { ok: true, attempts: attempt };
+    } catch (err) {
+      lastErr = err;
+      try {
+        // Aborted transaction on a pooled client would poison the retry.
+        await client.query('ROLLBACK');
+      } catch (_e) {
+        /* not in a transaction */
+      }
+      if (attempt < maxAttempts) await new Promise((r) => setTimeout(r, 250 * attempt));
+    }
+  }
+  fabSchemaStatus.ready = false;
+  fabSchemaStatus.attempts = maxAttempts;
+  fabSchemaStatus.last_error = lastErr ? lastErr.message : 'unknown';
+  fabSchemaStatus.checked_at = new Date().toISOString();
+  (log.error || log.warn).call(
+    log,
+    `[migration] CRITICAL: Fabrication employee schema NOT ready after ${maxAttempts} attempts: ${fabSchemaStatus.last_error}. ` +
+      'Phase-Based kiosks keep working; the Simplified Fabrication kiosk is unavailable until this succeeds ' +
+      '(it retries automatically on use and on the next start).'
+  );
+  return { ok: false, error: fabSchemaStatus.last_error };
 }
 
 /**
@@ -1511,6 +1609,7 @@ async function runSchemaMigration(client, options = {}) {
 
     await ensureEmployeeShopsSchema(client, log);
     await ensureAssemblyDurationCorrectionsSchema(client, log);
+    await ensureFabEmployeesSchema(client, log);
     await ensureLaborHourCorrectionsSchema(client, log);
     await ensurePhase3DomeSchema(client, log);
     await ensurePhase3DomeSoftDelete(client, log);
@@ -1556,6 +1655,9 @@ module.exports = {
   runAdditiveSchemaPass,
   ensureEmployeeShopsSchema,
   EMPLOYEE_SHOPS_SQL,
+  ensureFabEmployeesSchema,
+  getFabSchemaStatus,
+  FAB_EMPLOYEES_SQL,
   ensureAssemblyDurationCorrectionsSchema,
   ASSEMBLY_DURATION_CORRECTIONS_SQL,
   ensureLaborHourCorrectionsSchema,

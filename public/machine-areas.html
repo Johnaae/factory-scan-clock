@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -68,6 +68,13 @@
               <option value="dome">Dome Shop</option>
             </select>
           </div>
+          <div class="field" id="newMachineFabWorkflowField" hidden style="display:none">
+            <label for="newMachineFabWorkflow">Fabrication workflow</label>
+            <select id="newMachineFabWorkflow">
+              <option value="phase" selected>Phase-Based Fabrication (team + phase scans)</option>
+              <option value="simplified">Simplified Fabrication (employee-based)</option>
+            </select>
+          </div>
           <button id="btnAddMachine" class="btn btn-primary manager-form-action-btn" type="button">Add machine</button>
         </div>
         <div class="toastline manager-alert" id="machineHint"></div>
@@ -101,6 +108,6 @@
         </div>
       </div>
     </div>
-    <script src="/machine-areas.js?v=4"></script>
+    <script src="/machine-areas.js?v=7"></script>
   </body>
 </html>

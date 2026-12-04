@@ -5,9 +5,35 @@
  * All values come from getTankReportPayload() — no separate labor math.
  */
 
+const { fabWorkflowExport, workflowOfSession, WORKFLOW_LABEL } = require('./tank-report-fab-workflow');
+
+function hoursOfMs(ms) {
+  const n = Number(ms);
+  return Number.isFinite(n) ? Math.round((n / 3600000) * 100) / 100 : '';
+}
+const hmFmt = (ms) => hmShort(ms);
+function hmShort(ms) {
+  const n = Number(ms) || 0;
+  const m = Math.round(n / 60000);
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
+function numericMoney(v) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n * 100) / 100 : '';
+}
+
 function dash(v) {
   if (v == null || v === '') return '—';
   return String(v);
+}
+
+/** Hide per-machine internal FAB team names in reports. */
+function displayTeamName(name) {
+  const s = String(name || '').trim();
+  if (!s) return '';
+  if (/^FAB Internal/i.test(s) || /^FAB-INTERNAL-/i.test(s)) return 'Fabrication';
+  return s;
 }
 
 function fmtWhen(iso) {
@@ -78,7 +104,7 @@ function collectPhaseSessions(data) {
         piece_number: s.piece_number != null ? Number(s.piece_number) : null,
         phase: s.phase_name || phase.phase_name || s.phase_code || phase.phase_code || '',
         phase_code: s.phase_code || phase.phase_code || '',
-        team: s.team_name || '',
+        team: displayTeamName(s.team_name) || '',
         machine: s.machine_name || '',
         started_at: s.started_at || '',
         ended_at: endRaw,
@@ -89,6 +115,9 @@ function collectPhaseSessions(data) {
         }),
         duration_hours: numericHours({ hours: s.duration_hours }),
         status: s.status_label || s.status || '',
+        workflow: workflowOfSession(s),
+        basis: 'Raw session',
+        cost: s.total_estimated_cost != null ? numericMoney(s.total_estimated_cost) : '',
         is_edited: !!s.is_edited,
         edited_by: latestEdit ? latestEdit.edited_by_name || '' : '',
         edit_reason: s.latest_edit_reason || (latestEdit && latestEdit.edit_reason) || '',
@@ -132,7 +161,7 @@ function overviewFields(data) {
 
   return {
     tank_number: tank.tank_number || '',
-    team: meta.team_name || '',
+    team: displayTeamName(meta.team_name) || '',
     machine: meta.machine_name || '',
     status: meta.production_status || tank.status || '',
     progress:
@@ -265,7 +294,7 @@ function laborRows(data) {
   return (teamProduction.member_breakdown || []).map((m) => ({
     employee: m.employee_name || '',
     employee_code: m.employee_code || '',
-    team: m.team_name || '',
+    team: displayTeamName(m.team_name) || '',
     time_on_tank: formatDurationHm({
       ms: m.total_ms,
       hours: m.total_hours,
@@ -436,7 +465,14 @@ function buildTankReportCsv(data) {
     'Model',
     'Require Test',
     'Domes Installed',
+    'FAB Workflow Mode',
+    'FAB Workflow',
+    'Time Basis',
+    'Labor Cost',
+    'Employee Labor Hours',
+    'Lifecycle Duration',
   ];
+  const fabWf = fabWorkflowExport(data);
   const lines = [csvRow(header)];
   const pushRow = (row) => {
     lines.push(
@@ -483,6 +519,12 @@ function buildTankReportCsv(data) {
         overview.model,
         overview.requires_test,
         overview.domes_installed,
+        fabWf.mode_label,
+        row.workflow || '',
+        row.basis || '',
+        row.cost != null ? row.cost : '',
+        row.employee_hours != null ? row.employee_hours : '',
+        overview.duration,
       ])
     );
   };
@@ -524,7 +566,63 @@ function buildTankReportCsv(data) {
     });
   }
 
-  if (!sessions.length && !stageSessions.length && !testAttempts.length && !domeShopRows.length) {
+  // FAB workflow summary rows (reconciliation, Simplified by piece, individual employee labor).
+  const fabSummaryRows = [];
+  for (const r of fabWf.reconciliation) {
+    fabSummaryRows.push({
+      tank_number: overview.tank_number,
+      department: 'FAB RECONCILIATION',
+      phase: r.label,
+      duration: r.display,
+      duration_hours: hoursOfMs(r.ms),
+      status: r.basis,
+      basis: r.basis,
+      note: 'Raw session totals are NOT the tank Production Running Time; see the deduplicated line.',
+    });
+  }
+  for (const p of fabWf.simplified_pieces) {
+    fabSummaryRows.push({
+      tank_number: overview.tank_number,
+      department: 'FAB SIMPLIFIED',
+      piece_number: p.piece_number,
+      phase: 'Production Running Time (by piece)',
+      workflow: WORKFLOW_LABEL.simplified,
+      basis: 'Deduplicated production running time',
+      duration: p.running_display,
+      duration_hours: p.running_hours,
+      employee_hours: hoursOfMs(p.labor_ms),
+      status: `${p.session_count} session(s)`,
+      note: [
+        `activities: ${p.activities.map((a) => `${a.name} ${a.running_display}`).join('; ') || '—'}`,
+        `labor ${p.labor_display}`,
+        `employees: ${p.employees.map((e) => `${e.employee_name} ${e.total_display}`).join('; ') || '—'}`,
+      ].join(' | '),
+    });
+  }
+  for (const e of fabWf.employees) {
+    fabSummaryRows.push({
+      tank_number: overview.tank_number,
+      department: 'FAB EMPLOYEE LABOR',
+      phase: e.employee_name,
+      team: e.workflows_label,
+      workflow: e.workflows_label,
+      basis: 'Individual labor (deduplicated)',
+      duration: e.total_display,
+      duration_hours: e.total_hours,
+      employee_hours: e.total_hours,
+      cost: e.estimated_cost,
+      status: e.employee_code,
+      note: `Phase-Based ${hmShort(e.phase_ms)}; Simplified ${hmShort(e.simplified_ms)}; rate ${e.hourly_rate}/h`,
+    });
+  }
+
+  if (
+    !sessions.length &&
+    !stageSessions.length &&
+    !testAttempts.length &&
+    !domeShopRows.length &&
+    !fabSummaryRows.length
+  ) {
     pushRow({
       tank_number: overview.tank_number,
       department: '',
@@ -550,6 +648,7 @@ function buildTankReportCsv(data) {
     for (const s of stageSessions) pushRow(s);
     for (const a of testAttempts) pushRow(a);
     for (const r of domeShopRows) pushRow(r);
+    for (const r of fabSummaryRows) pushRow(r);
   }
   // UTF-8 BOM helps Excel open CSV correctly
   return `\uFEFF${lines.join('\r\n')}\r\n`;
@@ -574,6 +673,7 @@ async function buildTankReportXlsxBuffer(data) {
   const labor = laborRows(data);
   const sessions = collectPhaseSessions(data);
   const events = downtimeAlertRows(data);
+  const fabWf = fabWorkflowExport(data);
 
   const sheet1 = workbook.addWorksheet('Overview', {
     views: [{ state: 'frozen', ySplit: 1 }],
@@ -595,7 +695,8 @@ async function buildTankReportXlsxBuffer(data) {
     ['Require Test', overview.requires_test],
     ['Current/Final Phase', overview.current_phase],
     ['Piece', overview.piece_label],
-    ['Total Running Time', overview.total_production_running],
+    ['FAB Workflow Mode', fabWf.mode_label],
+    ['Total Running Time (deduplicated)', overview.total_production_running],
     ['Total Running Hours (decimal)', overview.total_production_running_hours],
     ['Total Labor Time', overview.total_labor],
     ['Total Labor Hours (decimal)', overview.total_labor_hours],
@@ -603,7 +704,7 @@ async function buildTankReportXlsxBuffer(data) {
     ['Dome Shop Labor Time', overview.dome_shop_labor],
     ['Testing / QA-QC Time', overview.testing_elapsed],
     ['Testing / QA-QC Hours (decimal)', overview.testing_elapsed_hours],
-    ['Duration (lifecycle)', overview.duration],
+    ['Duration (tank lifecycle — not running time or labor)', overview.duration],
     ['Downtime Total', overview.downtime_total],
     ['Domes Installed', overview.domes_installed],
     ['Description', overview.description],
@@ -624,7 +725,8 @@ async function buildTankReportXlsxBuffer(data) {
   for (const [field, value] of [
     ['Winding Machine', overview.machine],
     ['FAB Team', overview.team],
-    ['FAB Running Time', overview.fab_running],
+    ['FAB Workflow Mode', fabWf.mode_label],
+    ['FAB Running Time (Production Running Time, deduplicated)', overview.fab_running],
     ['FAB Running Hours (decimal)', overview.fab_running_hours],
     ['FAB Labor Time', overview.fab_labor],
     ['FAB Labor Hours (decimal)', overview.fab_labor_hours],
@@ -641,8 +743,13 @@ async function buildTankReportXlsxBuffer(data) {
     { header: 'Employee', key: 'employee', width: 28 },
     { header: 'Employee Code', key: 'employee_code', width: 16 },
     { header: 'Team', key: 'team', width: 36 },
-    { header: 'Time on Tank', key: 'time_on_tank', width: 16 },
+    { header: 'Time on Tank (combined)', key: 'time_on_tank', width: 20 },
     { header: 'Hours (decimal)', key: 'hours', width: 16 },
+    { header: 'Workflow(s)', key: 'workflows', width: 44 },
+    { header: 'Phase-Based Time', key: 'phase_time', width: 18 },
+    { header: 'Simplified Time', key: 'simplified_time', width: 18 },
+    { header: 'Hourly Rate', key: 'rate', width: 12 },
+    { header: 'Labor Cost', key: 'cost', width: 12 },
   ];
   if (!labor.length) {
     sheet2.addRow({
@@ -653,9 +760,84 @@ async function buildTankReportXlsxBuffer(data) {
       hours: '',
     });
   } else {
-    for (const row of labor) sheet2.addRow(row);
+    const byId = new Map(fabWf.employees.map((e) => [Number(e.employee_id), e]));
+    const byName = new Map(fabWf.employees.map((e) => [`${e.employee_name}|${e.employee_code}`, e]));
+    for (const row of labor) {
+      const e = byName.get(`${row.employee}|${row.employee_code}`) || byId.get(Number(row.employee_id)) || null;
+      sheet2.addRow({
+        ...row,
+        workflows: e ? e.workflows_label : '',
+        phase_time: e ? hmFmt(e.phase_ms) : '',
+        simplified_time: e ? hmFmt(e.simplified_ms) : '',
+        rate: e ? e.hourly_rate : '',
+        cost: e ? e.estimated_cost : '',
+      });
+    }
+    const totalRow = sheet2.addRow({
+      employee: 'TOTAL (combined individual labor)',
+      time_on_tank: formatDurationHm({ ms: fabWf.totals.labor_ms }),
+      hours: Math.round((fabWf.totals.labor_ms / 3600000) * 100) / 100,
+      cost: fabWf.totals.estimated_cost,
+    });
+    totalRow.font = { bold: true };
   }
   styleHeader(sheet2);
+
+  // Raw session totals vs deduplicated Production Running Time (all modes).
+  if (fabWf.reconciliation.length) {
+    const sheetRec = workbook.addWorksheet('FAB Reconciliation', { views: [{ state: 'frozen', ySplit: 1 }] });
+    sheetRec.columns = [
+      { header: 'Line', key: 'label', width: 62 },
+      { header: 'Time', key: 'display', width: 14 },
+      { header: 'Hours (decimal)', key: 'hours', width: 16 },
+      { header: 'Basis', key: 'basis', width: 46 },
+    ];
+    for (const r of fabWf.reconciliation) {
+      const row = sheetRec.addRow({
+        label: r.label,
+        display: r.display,
+        hours: Math.round((r.ms / 3600000) * 100) / 100,
+        basis: r.basis,
+      });
+      if (r.key === 'production_running' || r.key === 'employee_labor') row.font = { bold: true };
+    }
+    sheetRec.addRow({});
+    sheetRec.addRow({
+      label: 'Tank lifecycle Duration (first scan to last event) is a separate figure and is not summed here.',
+    });
+    styleHeader(sheetRec);
+  }
+
+  // Simplified Fabrication: production running time grouped by piece.
+  if (fabWf.showSimplified) {
+    const sheetSimp = workbook.addWorksheet('FAB Simplified by Piece', {
+      views: [{ state: 'frozen', ySplit: 1 }],
+    });
+    sheetSimp.columns = [
+      { header: 'Piece', key: 'piece', width: 10 },
+      { header: 'Production Running Time', key: 'running', width: 24 },
+      { header: 'Running Hours (decimal)', key: 'hours', width: 22 },
+      { header: 'Employee Labor', key: 'labor', width: 16 },
+      { header: 'Sessions', key: 'sessions', width: 10 },
+      { header: 'Activities (Production / Dome Install / Correction)', key: 'activities', width: 56 },
+      { header: 'Employees', key: 'employees', width: 56 },
+    ];
+    if (!fabWf.simplified_pieces.length) {
+      sheetSimp.addRow({ piece: '—', activities: 'No Simplified Fabrication production recorded' });
+    }
+    for (const p of fabWf.simplified_pieces) {
+      sheetSimp.addRow({
+        piece: p.piece_number,
+        running: p.running_display,
+        hours: p.running_hours,
+        labor: p.labor_display,
+        sessions: p.session_count,
+        activities: p.activities.map((a) => `${a.name} ${a.running_display}`).join('; '),
+        employees: p.employees.map((e) => `${e.employee_name} ${e.total_display}`).join('; '),
+      });
+    }
+    styleHeader(sheetSimp);
+  }
 
   const sheet3 = workbook.addWorksheet('FAB Phase History', {
     views: [{ state: 'frozen', ySplit: 1 }],
@@ -664,12 +846,14 @@ async function buildTankReportXlsxBuffer(data) {
     { header: 'Tank #', key: 'tank_number', width: 12 },
     { header: 'Piece #', key: 'piece_number', width: 10 },
     { header: 'Phase', key: 'phase', width: 18 },
+    { header: 'Workflow', key: 'workflow', width: 24 },
     { header: 'Team', key: 'team', width: 18 },
     { header: 'Machine', key: 'machine', width: 22 },
     { header: 'Start Time', key: 'start', width: 22 },
     { header: 'End Time', key: 'end', width: 22 },
-    { header: 'Duration', key: 'duration', width: 12 },
+    { header: 'Duration (raw session)', key: 'duration', width: 20 },
     { header: 'Duration Hours', key: 'duration_hours', width: 14 },
+    { header: 'Labor Cost (session)', key: 'cost', width: 16 },
     { header: 'Status', key: 'status', width: 14 },
     { header: 'Edited By', key: 'edited_by', width: 18 },
     { header: 'Edit Reason', key: 'edit_reason', width: 32 },
@@ -695,12 +879,14 @@ async function buildTankReportXlsxBuffer(data) {
         tank_number: s.tank_number,
         piece_number: s.piece_number != null ? s.piece_number : '',
         phase: s.phase,
+        workflow: s.workflow,
         team: s.team,
         machine: s.machine,
         start: fmtWhen(s.started_at),
         end: s.end_display,
         duration: s.duration,
         duration_hours: s.duration_hours != null ? s.duration_hours : '',
+        cost: s.cost,
         status: s.status,
         edited_by: s.edited_by,
         edit_reason: s.edit_reason,

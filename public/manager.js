@@ -10,6 +10,7 @@ const tankRequiresTest = document.getElementById('tankRequiresTest');
 const tankSearch = document.getElementById('tankSearch');
 const btnClearTankSearch = document.getElementById('btnClearTankSearch');
 const tankStatusFilter = document.getElementById('tankStatusFilter');
+const tankDeptFilter = document.getElementById('tankDeptFilter');
 const btnAddTank = document.getElementById('btnAddTank');
 const tankHint = document.getElementById('tankHint');
 const tankBody = document.getElementById('tankBody');
@@ -47,6 +48,16 @@ const removeDomeHint = document.getElementById('removeDomeHint');
 const btnConfirmRemoveDome = document.getElementById('btnConfirmRemoveDome');
 const btnCancelRemoveDome = document.getElementById('btnCancelRemoveDome');
 const btnCloseRemoveDome = document.getElementById('btnCloseRemoveDome');
+const addDomeBackdrop = document.getElementById('addDomeBackdrop');
+const addDomeSummary = document.getElementById('addDomeSummary');
+const addDomePiece = document.getElementById('addDomePiece');
+const addDomeSelect = document.getElementById('addDomeSelect');
+const addDomeNote = document.getElementById('addDomeNote');
+const addDomeHint = document.getElementById('addDomeHint');
+const btnConfirmAddDome = document.getElementById('btnConfirmAddDome');
+const btnCancelAddDome = document.getElementById('btnCancelAddDome');
+const btnCloseAddDome = document.getElementById('btnCloseAddDome');
+let addDomeState = { tankId: null, tankNumber: '', busy: false };
 const btnSaveTankEdit = document.getElementById('btnSaveTankEdit');
 const btnCancelTankEdit = document.getElementById('btnCancelTankEdit');
 const btnCloseTankEdit = document.getElementById('btnCloseTankEdit');
@@ -154,7 +165,7 @@ function apiErrorMessage(data, fallback) {
 }
 
 function tankTableColSpan(filter) {
-  return filter === 'trash' ? 8 : 10;
+  return filter === 'trash' ? 8 : 11;
 }
 
 function renderTankTableMessage(filter, message) {
@@ -376,8 +387,19 @@ function statusBadgeFor(value, labelOverride) {
   return `<span class="badge ${cls}">${label}</span>`;
 }
 
+/**
+ * Lifecycle key to DISPLAY. Dome Install belongs to Fabrication, so the legacy
+ * "ready_for_dome_install" / "dome_installed" statuses are replaced by a key derived on the server
+ * from the actual FAB / Assembly / Testing / QA records (display_status). Raw t.status is unchanged
+ * and still drives workflow rules (e.g. Complete Tank).
+ */
+function tankLifecycleKey(t) {
+  const shown = t && t.display_status ? String(t.display_status) : '';
+  return (shown || String((t && t.status) || 'active')).toLowerCase();
+}
+
 function tankStatusLabel(t) {
-  const st = String((t && t.status) || 'active').toLowerCase();
+  const st = tankLifecycleKey(t);
   if (t && t.testing_status_label && (st === 'testing_in_progress' || st === 'testing_failed')) {
     return t.testing_status_label;
   }
@@ -402,58 +424,84 @@ function tankStatusLabel(t) {
     if (t && t.is_testing_retest) return 'Testing — Retest';
     return 'Testing';
   }
-  if (st === 'ready_for_dome_install' || st === 'ready_for_final_completion') return 'Ready for Dome Install';
-  if (st === 'dome_installed') return 'Dome Installed';
+  if (st === 'ready_to_complete') return 'Ready to Complete';
   if (t && t.production_status === 'Ready to Complete') return 'Ready to Complete';
   if (st === 'waiting') return 'Waiting';
   if (st === 'paused') return 'In Progress — Paused';
   return 'In Progress';
 }
 
-function tankDomeLine(t) {
+/** Dedicated "Dome" column: Pending + Add Dome, Installing, or green ✓ Installed. */
+function renderTankDomeCell(t) {
   const DI = window.DomeI18n;
-  if (!DI || !t) return '';
-  const st = String(t.status || '').toLowerCase();
-  const d = t.dome_summary;
-  const parts = [];
-  if (d && d.installed && d.installed.length) {
-    parts.push(
-      `${DI.tr('mgr.dome.installed')}: ${d.installed
-        .map((x) =>
-          x.piece_number != null
-            ? DI.tr('mgr.dome.piece', { piece: x.piece_number, dome: x.dome_number })
-            : x.dome_number
-        )
-        .join(', ')}`
+  const dash = '<span class="tank-dome-none">—</span>';
+  if (!t) return dash;
+  const d = t.dome_summary || {};
+  const tr = (key, vars, fallback) => (DI ? DI.tr(key, vars) : fallback);
+  const fmt = (x) =>
+    x.piece_number != null
+      ? tr('mgr.dome.piece', { piece: x.piece_number, dome: x.dome_number }, `P${x.piece_number}:${x.dome_number}`)
+      : x.dome_number;
+  const installed = Array.isArray(d.installed) ? d.installed : [];
+  const installing = Array.isArray(d.in_progress) ? d.in_progress : [];
+  const pending = tankPendingDomePieces(t);
+  const addBtn = tankAddDomeButton(t);
+  const rows = [];
+
+  if (installing.length) {
+    rows.push(
+      `<span class="tank-dome-state is-installing" title="${escapeHtml(installing.map(fmt).join(', '))}"><span class="tank-dome-txt">${escapeHtml(
+        tr('mgr.dome.installing', { list: installing.map(fmt).join(', ') }, `Installing — ${installing.map(fmt).join(', ')}`)
+      )}</span></span>`
     );
   }
-  if (d && d.in_progress && d.in_progress.length) {
-    parts.push(
-      DI.tr('mgr.dome.installing', {
-        list: d.in_progress
-          .map((x) =>
-            x.piece_number != null
-              ? DI.tr('mgr.dome.piece', { piece: x.piece_number, dome: x.dome_number })
-              : x.dome_number
-          )
-          .join(', '),
-      })
-    );
+  if (installed.length) {
+    const nums = installed.map(fmt).join(', ');
+    if (!pending.length && !installing.length) {
+      rows.push(
+        `<span class="tank-dome-state is-installed" title="${escapeHtml(nums)}"><span class="tank-dome-check" aria-hidden="true">✓</span>Installed</span>` +
+          `<span class="tank-dome-nums">${escapeHtml(nums)}</span>`
+      );
+    } else {
+      rows.push(
+        `<span class="tank-dome-state is-installed is-partial" title="${escapeHtml(nums)}"><span class="tank-dome-check" aria-hidden="true">✓</span><span class="tank-dome-txt">${escapeHtml(nums)}</span></span>`
+      );
+    }
   }
-  if (d && d.override) parts.push(DI.tr('mgr.dome.override'));
-  if (!parts.length && (st === 'ready_for_dome_install' || st === 'ready_for_final_completion')) {
-    parts.push(DI.tr('mgr.dome.pending'));
-  } else if (
-    !parts.length &&
-    st !== 'archived' &&
-    st !== 'completed' &&
-    st !== 'dome_installed'
-  ) {
-    // FAB → QA active tanks without a dome yet: Pending (Dome Install is optional before Assembly).
-    parts.push(DI.tr('mgr.dome.pending'));
+  if (d.override) {
+    rows.push(`<span class="tank-dome-state is-override">${escapeHtml(tr('mgr.dome.override', null, 'Completed with override'))}</span>`);
   }
-  if (!parts.length) return '';
-  return `<div class="tank-dome-line" style="font-size:12px;font-weight:700;color:#1e40af;margin-top:3px">${escapeHtml(parts.join(' · '))}</div>`;
+  // Dome Install is part of FAB: a missing dome is shown (and can be added) on any tank, including
+  // completed ones, and never depends on the lifecycle status.
+  const showPending = pending.length > 0;
+  if (showPending && addBtn) {
+    rows.push(`<span class="tank-dome-pending-row"><span class="tank-dome-state is-pending">Pending</span>${addBtn}</span>`);
+  } else if (!rows.length) {
+    return dash;
+  }
+  return `<div class="tank-dome-cell">${rows.join('')}</div>`;
+}
+
+/** Pieces (1..piece_count) without an installed / installing dome. */
+function tankPendingDomePieces(t) {
+  const total = Math.min(8, Math.max(1, Number(t && t.piece_count) || 1));
+  const d = t && t.dome_summary;
+  const taken = new Set();
+  [...((d && d.installed) || []), ...((d && d.in_progress) || [])].forEach((x) => {
+    if (x && x.piece_number != null) taken.add(Number(x.piece_number));
+  });
+  const out = [];
+  for (let n = 1; n <= total; n += 1) if (!taken.has(n)) out.push(n);
+  return out;
+}
+
+/** Small "+ Add Dome" next to Dome: Pending. Hidden only when every piece has a dome (or the tank is trashed). Works on completed tanks too. */
+function tankAddDomeButton(t) {
+  if (!t || t.deleted_at) return '';
+  if (!tankPendingDomePieces(t).length) return '';
+  return `<button type="button" class="btn btn-sm tank-add-dome-btn" data-act="add-dome" data-id="${Number(
+    t.id
+  )}" data-tank="${escapeHtml(t.tank_number || '')}" title="Manually record a dome installation">+ Add Dome</button>`;
 }
 
 function tankBulkheadLine(t) {
@@ -466,7 +514,92 @@ function tankBulkheadLine(t) {
 }
 
 function tankStatusBadge(t) {
-  return tankStatusBadgeBase(t) + tankDomeLine(t) + tankBulkheadLine(t);
+  return tankStatusBadgeBase(t) + tankBulkheadLine(t);
+}
+
+const TANK_DEPT_NAMES = { fab: 'FAB', assembly: 'Assembly', testing: 'Testing', qa: 'QA/QC' };
+
+function getTankDeptFilter() {
+  const raw = tankDeptFilter ? String(tankDeptFilter.value || '').toLowerCase() : 'all';
+  return TANK_DEPT_NAMES[raw] ? raw : 'all';
+}
+
+/** A tank belongs to every department it currently has an entry for (Assembly + Testing can overlap). */
+function tankInDepartment(t, code) {
+  const list = t && Array.isArray(t.departments) ? t.departments : [];
+  return list.some((d) => d && d.code === code);
+}
+
+function tankDeptEmptyMessage(code) {
+  return `No tanks currently in ${TANK_DEPT_NAMES[code] || 'this department'}`;
+}
+
+/**
+ * Department column. One line per department (Assembly and Testing can both show).
+ * FAB is always ONE aggregated status plus a compact "done/total completed" progress bar —
+ * per-piece detail lives in View Report, so row height never depends on piece count.
+ */
+function renderTankDepartmentCell(t) {
+  const depts = t && Array.isArray(t.departments) ? t.departments : [];
+  if (!depts.length) return '';
+  const lines = [];
+  depts.forEach((d) => {
+    const name = escapeHtml(d.label || TANK_DEPT_NAMES[d.code] || d.code);
+    const badge = `<span class="tank-dept-badge is-${escapeHtml(d.status)}">${escapeHtml(d.status_label)}</span>`;
+    let title = `${d.label || name} — ${d.status_label}`;
+    let extra = '';
+    if (d.code === 'fab' && Number(d.piece_count) > 0) {
+      const total = Number(d.piece_count) || 1;
+      const done = Math.min(total, Math.max(0, Number(d.completed_count) || 0));
+      const pct = Math.round((done / total) * 100);
+      title += ` · ${done} of ${total} pieces completed`;
+      extra =
+        `<span class="tank-dept-progress"><span class="tank-dept-bar is-${escapeHtml(d.status)}" role="progressbar" aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${done}" aria-label="FAB pieces completed">` +
+        `<span class="tank-dept-bar-fill" style="width:${pct}%"></span></span>` +
+        `<span class="tank-dept-count">${done}/${total} completed</span></span>`;
+    }
+    lines.push(
+      `<div class="tank-dept-item" data-dept="${escapeHtml(d.code)}" title="${escapeHtml(title)}">` +
+        `<div class="tank-dept-line"><span class="tank-dept-name">${name}</span>${badge}</div>${extra}</div>`
+    );
+  });
+  return `<div class="tank-dept-cell">${lines.join('')}</div>`;
+}
+
+/**
+ * "Production Status" column (replaces the former Department + Status columns). UI only — the
+ * backend status fields are unchanged and keep driving workflow rules.
+ *   Completed / archived   -> one "Completed" badge
+ *   Ready to Complete      -> one "Ready to Complete" badge (server-derived can_complete)
+ *   otherwise              -> one line per department (Assembly and Testing stay independent),
+ *                             FAB with its compact n/m progress bar
+ *   no department entry    -> the plain lifecycle label as a neutral badge (never blank)
+ */
+function renderTankProductionStatusCell(t) {
+  const st = String((t && t.status) || '').toLowerCase();
+  const badge = (cls, text, title) =>
+    `<div class="tank-dept-cell"><div class="tank-dept-line"><span class="tank-dept-badge tank-ps-badge ${cls}" title="${escapeHtml(
+      title || text
+    )}">${escapeHtml(text)}</span></div></div>`;
+  let html;
+  if (st === 'archived' || st === 'completed') {
+    html = badge('is-ps-completed', 'Completed', 'Completed / archived');
+  } else if (t && (t.can_complete === true || tankLifecycleKey(t) === 'ready_to_complete')) {
+    html = badge('is-ps-ready', 'Ready to Complete', 'FAB, Assembly, Testing and QA/QC are complete');
+  } else {
+    html = renderTankDepartmentCell(t);
+    if (!html) {
+      // Legacy rows can finish Assembly/Testing with no department entry: show the QA/QC step
+      // the records point to, instead of a duplicate lifecycle label.
+      const qaKey = { ready_for_qa: ['waiting', 'Waiting'], qa_in_progress: ['working', 'Working'], qa_failed: ['failed', 'Failed'] }[
+        tankLifecycleKey(t)
+      ];
+      html = qaKey
+        ? renderTankDepartmentCell({ departments: [{ code: 'qa', label: 'QA/QC', status: qaKey[0], status_label: qaKey[1] }] })
+        : badge('is-waiting', tankStatusLabel(t));
+    }
+  }
+  return html + tankBulkheadLine(t);
 }
 
 function renderTankReportBulkheadItem(data) {
@@ -623,7 +756,7 @@ function renderTankReportDomeShopUnits(domeShop) {
 }
 
 function tankStatusBadgeBase(t) {
-  const st = String((t && t.status) || 'active').toLowerCase();
+  const st = tankLifecycleKey(t);
   if (st === 'archived') return '<span class="badge badge-muted">Completed</span>';
   if (st === 'rework_required') return '<span class="badge badge-warn">Rework Required</span>';
   if (st === 'ready_for_assembly') {
@@ -646,10 +779,7 @@ function tankStatusBadgeBase(t) {
     const label = t && t.is_testing_retest ? 'Testing — Retest' : 'Testing';
     return `<span class="badge badge-in">${escapeHtml(label)}</span>`;
   }
-  if (st === 'ready_for_dome_install' || st === 'ready_for_final_completion') {
-    return '<span class="badge badge-warn">Ready for Dome Install</span>';
-  }
-  if (st === 'dome_installed') return '<span class="badge badge-in">Dome Installed</span>';
+  if (st === 'ready_to_complete') return '<span class="badge badge-warn">Ready to Complete</span>';
   if (t && t.production_status === 'Ready to Complete') {
     return '<span class="badge badge-warn">Ready to Complete</span>';
   }
@@ -680,7 +810,7 @@ function updateTankTableHead(filter) {
   }
   tankTableHead.innerHTML = `<tr>
     <th><input type="checkbox" id="tankSelectAll" aria-label="Select all" /></th>
-    <th>Tank #</th><th>Project Name</th><th>Model</th><th>Pieces</th><th>Status</th><th>Created</th><th>Started</th><th>Duration</th><th>Actions</th>
+    <th>Tank #</th><th>Project Name</th><th>Model</th><th>Pieces</th><th class="tank-ps-th">Production Status</th><th>Dome</th><th>Created</th><th>Started</th><th>Duration</th><th>Actions</th>
   </tr>`;
   const selectAll = document.getElementById('tankSelectAll');
   if (selectAll) {
@@ -702,8 +832,8 @@ function previousStatusLabel(status) {
   if (st === 'removed_from_assembly') return 'Removed from Assembly';
   if (st === 'ready_for_testing') return 'Ready for Testing';
   if (st === 'testing_in_progress') return 'Testing In Progress';
-  if (st === 'ready_for_dome_install' || st === 'ready_for_final_completion') return 'Ready for Dome Install';
-  if (st === 'dome_installed') return 'Dome Installed';
+  // Dome Install is part of FAB: never a previous lifecycle status.
+  if (st === 'ready_for_dome_install' || st === 'ready_for_final_completion' || st === 'dome_installed') return 'In Progress';
   if (st === 'waiting') return 'Waiting';
   if (st === 'paused') return 'Paused';
   if (st === 'active') return 'Active';
@@ -831,8 +961,17 @@ function openTankActionsMenu(anchorBtn) {
 
 function renderNormalTankActionsCell(t) {
   const st = String((t && t.status) || '').toLowerCase();
+  // Complete Tank is offered when the actual FAB / Assembly / required Testing / QA records are
+  // complete (server-derived `can_complete`) — never because of a dome or a legacy dome status.
+  // Dome-independent fallback only if the server could not derive it.
   const canComplete =
-    st === 'ready_for_dome_install' || st === 'ready_for_final_completion' || st === 'dome_installed' ? '1' : '0';
+    t && typeof t.can_complete === 'boolean'
+      ? t.can_complete
+        ? '1'
+        : '0'
+      : st === 'ready_for_dome_install' || st === 'ready_for_final_completion' || st === 'dome_installed'
+        ? '1'
+        : '0';
   return `<td class="tank-actions-cell">
     <div class="tank-actions">
       <button type="button" class="btn btn-sm btn-primary" data-act="report" data-id="${t.id}">View Report</button>
@@ -875,6 +1014,7 @@ function handleTankActionButton(btn) {
       });
     }
   }
+  if (act === 'add-dome') void openAddDomeDialog(id, btn.getAttribute('data-tank'));
   if (act === 'archive') void setTankStatus(id, 'archived', btn.getAttribute('data-tank'));
   if (act === 'restore') void setTankStatus(id, 'active');
   if (act === 'restore-to-assembly') {
@@ -944,6 +1084,7 @@ function managerModalOpen() {
     tankTrashConfirmBackdrop,
     tankTrashRestoreBackdrop,
     tankPermanentDeleteBackdrop,
+    addDomeBackdrop,
   ];
   return backs.some((el) => el && (el.classList.contains('show') || el.getAttribute('aria-hidden') === 'false'));
 }
@@ -1007,9 +1148,14 @@ async function loadTanks(opts = {}) {
     tankHint.textContent = '';
   }
   updateTrashFilterLabel(Number(data.trash_count) || 0);
-  const rows = Array.isArray(data.tanks) ? data.tanks : [];
+  const allRows = Array.isArray(data.tanks) ? data.tanks : [];
+  const deptFilter = statusFilter === 'trash' ? 'all' : getTankDeptFilter();
+  const rows = deptFilter === 'all' ? allRows : allRows.filter((t) => tankInDepartment(t, deptFilter));
   if (!rows.length) {
-    renderTankTableMessage(statusFilter, tankEmptyMessage(statusFilter));
+    renderTankTableMessage(
+      statusFilter,
+      deptFilter !== 'all' && allRows.length ? tankDeptEmptyMessage(deptFilter) : tankEmptyMessage(statusFilter)
+    );
     return;
   }
   if (statusFilter === 'trash') {
@@ -1046,7 +1192,8 @@ async function loadTanks(opts = {}) {
       <td>${escapeHtml(t.customer || '—')}</td>
       <td>${escapeHtml(t.model || '—')}</td>
       <td>${escapeHtml(pcs)}</td>
-      <td>${tankStatusBadge(t)}</td>
+      <td class="tank-ps-col">${renderTankProductionStatusCell(t)}</td>
+      <td class="tank-dome-col">${renderTankDomeCell(t)}</td>
       <td>${renderTankCreatedCell(t)}</td>
       <td>${started}</td>
       <td>${renderTankDurationBadge(t)}</td>
@@ -1259,6 +1406,131 @@ async function confirmRemoveDome() {
   }
 }
 
+/* ---------- Manual Dome Install (manager) ---------- */
+
+function closeAddDomeDialog() {
+  addDomeState = { tankId: null, tankNumber: '', busy: false };
+  if (addDomeNote) addDomeNote.value = '';
+  if (addDomeHint) addDomeHint.textContent = '';
+  if (addDomePiece) addDomePiece.innerHTML = '';
+  if (addDomeSelect) addDomeSelect.innerHTML = '';
+  if (btnConfirmAddDome) btnConfirmAddDome.disabled = true;
+  if (addDomeBackdrop) {
+    addDomeBackdrop.classList.remove('show');
+    addDomeBackdrop.setAttribute('aria-hidden', 'true');
+  }
+}
+
+function updateAddDomeConfirm() {
+  const ok = Boolean(
+    !addDomeState.busy && addDomePiece && addDomePiece.value && addDomeSelect && addDomeSelect.value
+  );
+  if (btnConfirmAddDome) btnConfirmAddDome.disabled = !ok;
+}
+
+async function openAddDomeDialog(tankId, tankNumber) {
+  if (!addDomeBackdrop || !Number.isFinite(Number(tankId))) return;
+  addDomeState = { tankId: Number(tankId), tankNumber: tankNumber || '', busy: false };
+  if (addDomeHint) addDomeHint.textContent = 'Loading…';
+  if (addDomeSummary) addDomeSummary.textContent = `Tank ${tankNumber || ''}`;
+  if (addDomeNote) addDomeNote.value = '';
+  if (btnConfirmAddDome) btnConfirmAddDome.disabled = true;
+  addDomeBackdrop.classList.add('show');
+  addDomeBackdrop.setAttribute('aria-hidden', 'false');
+  const { res, data } = await apiJson(`/api/manager/tanks/${Number(tankId)}/dome-install-options`);
+  if (addDomeState.tankId !== Number(tankId)) return;
+  if (!res.ok || !data.ok) {
+    if (addDomeHint) addDomeHint.textContent = (data && data.message) || 'Could not load dome options.';
+    return;
+  }
+  const DI = window.DomeI18n;
+  const pieces = Array.isArray(data.pieces) ? data.pieces : [];
+  const open = pieces.filter((p) => !p.installed);
+  if (addDomeSummary) addDomeSummary.textContent = `Tank ${data.tank_number}`;
+  if (addDomePiece) {
+    addDomePiece.innerHTML =
+      open.length === 1
+        ? ''
+        : '<option value="">Select piece…</option>';
+    addDomePiece.innerHTML += pieces
+      .map((p) => {
+        const label = p.installed
+          ? `Piece ${p.piece_number} — Dome ${p.dome_number || ''} ${p.install_status === 'in_progress' ? 'installing' : 'installed'}`
+          : `Piece ${p.piece_number}`;
+        return `<option value="${p.piece_number}"${p.installed ? ' disabled' : ''}${
+          open.length === 1 && !p.installed ? ' selected' : ''
+        }>${escapeHtml(label)}</option>`;
+      })
+      .join('');
+  }
+  const domes = Array.isArray(data.domes) ? data.domes : [];
+  if (addDomeSelect) {
+    addDomeSelect.innerHTML = domes.length
+      ? '<option value="">Select dome…</option>' +
+        domes
+          .map((d) => {
+            const desc = DI ? DI.describe(d) : [d.dome_type, d.diameter_label].filter(Boolean).join(' ');
+            return `<option value="${Number(d.id)}">${escapeHtml(`${d.dome_number}${desc ? ` — ${desc}` : ''}`)}</option>`;
+          })
+          .join('')
+      : '<option value="">No available domes in inventory</option>';
+    addDomeSelect.disabled = !domes.length;
+  }
+  if (addDomeHint) {
+    addDomeHint.textContent = !data.can_add
+      ? 'No piece on this tank can accept a dome.'
+      : !domes.length
+        ? 'No completed dome is available in inventory.'
+        : '';
+  }
+  updateAddDomeConfirm();
+}
+
+async function confirmAddDome() {
+  if (addDomeState.busy || !addDomeState.tankId) return;
+  const pieceNumber = Number(addDomePiece && addDomePiece.value);
+  const domeId = Number(addDomeSelect && addDomeSelect.value);
+  if (!pieceNumber || !domeId) {
+    if (addDomeHint) addDomeHint.textContent = 'Select a piece and a dome.';
+    return;
+  }
+  addDomeState.busy = true;
+  updateAddDomeConfirm();
+  tankActionInFlight = true;
+  try {
+    const { res, data } = await apiJson(`/api/manager/tanks/${addDomeState.tankId}/install-dome`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        piece_number: pieceNumber,
+        dome_id: domeId,
+        note: addDomeNote ? addDomeNote.value.trim() : '',
+      }),
+    });
+    if (!res.ok || !data.ok) {
+      addDomeState.busy = false;
+      if (addDomeHint) addDomeHint.textContent = (data && data.message) || 'Could not install dome.';
+      // Re-read options so stale pieces/domes disappear after a conflict.
+      const tid = addDomeState.tankId;
+      const tn = addDomeState.tankNumber;
+      if (res.status === 409) {
+        const msg = (data && data.message) || '';
+        await openAddDomeDialog(tid, tn);
+        if (addDomeHint) addDomeHint.textContent = msg;
+      }
+      return;
+    }
+    const msg = (data && data.message) || 'Dome installed.';
+    closeAddDomeDialog();
+    if (tankHint) tankHint.textContent = msg;
+    await loadTanks();
+  } finally {
+    tankActionInFlight = false;
+    addDomeState.busy = false;
+    updateAddDomeConfirm();
+  }
+}
+
 async function editTank(id) {
   const one = await apiJson(`/api/tanks/${id}/report`);
   let tank = one.res.ok && one.data && one.data.tank ? one.data.tank : null;
@@ -1280,7 +1552,8 @@ async function editTank(id) {
     if (String(tank.status || '').toLowerCase() === 'dome_installed') {
       const opt = document.createElement('option');
       opt.value = 'dome_installed';
-      opt.textContent = 'Dome Installed';
+      // Value stays the raw status (so Save never changes it); the label shows the real lifecycle status.
+      opt.textContent = tankStatusLabel(tank);
       opt.setAttribute('data-current-only', '1');
       editTankStatus.appendChild(opt);
     }
@@ -1360,27 +1633,9 @@ function printAllTanks() {
   window.open('/api/manager/tanks/print-selected?all=1', '_blank', 'noopener,noreferrer');
 }
 
-/**
- * Phase 3: Complete Tank answers 409 dome_required when no dome is installed. Ask the manager
- * for an override reason; returns the reason, or null when cancelled / too short.
- */
-function promptDomeOverrideReason(data, tankNumber) {
-  const DI = window.DomeI18n;
-  const text = DI
-    ? DI.tr('mgr.dome.overridePrompt', { tank: tankNumber || '' })
-    : (data && data.message) || 'No dome is installed. Enter an override reason:';
-  const reason = window.prompt(text, '');
-  if (reason == null) return null;
-  if (String(reason).trim().length < 3) {
-    tankHint.textContent = DI ? DI.tr('mgr.dome.reasonShort') : 'Enter a reason of at least 3 characters.';
-    return null;
-  }
-  return String(reason).trim();
-}
-
 function domeCompletionMessage(data, tankNumber) {
   const DI = window.DomeI18n;
-  if (DI && data && (data.error === 'dome_install_in_progress' || data.error === 'dome_required')) {
+  if (DI && data && data.error === 'dome_install_in_progress') {
     return DI.msg(data, { tank: tankNumber });
   }
   return (data && data.message) || 'Tank update failed.';
@@ -1401,15 +1656,8 @@ async function setTankStatus(id, nextStatus, tankNumber) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ status: makeActive ? 'active' : 'archived', ...(extra || {}) }),
     });
-  let { res, data } = await send();
-  if (!makeActive && !res.ok && data && data.error === 'dome_required' && data.override_allowed) {
-    const reason = promptDomeOverrideReason(data, tankNumber);
-    if (reason == null) {
-      tankActionInFlight = false;
-      return;
-    }
-    ({ res, data } = await send({ dome_override_reason: reason }));
-  }
+  // A missing dome no longer blocks completion, so there is no override prompt any more.
+  const { res, data } = await send();
   tankActionInFlight = false;
   if (!res.ok) {
     tankHint.textContent = domeCompletionMessage(data, tankNumber);
@@ -1612,8 +1860,20 @@ function renderTankReport(data) {
   const corrections = notes.filter((n) => String(n.note_type || '').toLowerCase() === 'correction');
   const downtimeRows = data.downtime_intervals || [];
   const qaQcRows = data.qa_qc_history || [];
+  // Fabrication workflow breakdown: legacy-only tanks keep the existing phase tables unchanged;
+  // simplified-only tanks show running time grouped by piece; mixed tanks show both.
+  const fabWorkflow = (teamProduction && teamProduction.fab_workflow_breakdown) || null;
+  const fabMode = fabWorkflow ? fabWorkflow.mode : 'phase';
+  const showPhaseBreakdown = fabMode !== 'simplified';
+  const showSimplifiedBreakdown = fabMode === 'simplified' || fabMode === 'mixed';
   const phaseTimeSummary =
-    (teamProduction && teamProduction.phase_time_summary) || data.phase_time_summary || [];
+    fabMode === 'mixed' && teamProduction.phase_time_summary_by_workflow
+      ? teamProduction.phase_time_summary_by_workflow.phase || []
+      : (teamProduction && teamProduction.phase_time_summary) || data.phase_time_summary || [];
+  const phasesForDisplay =
+    teamProduction && teamProduction.phases_by_workflow && (fabMode === 'mixed' || fabMode === 'simplified')
+      ? teamProduction.phases_by_workflow[fabMode === 'mixed' ? 'phase' : 'simplified'] || []
+      : (teamProduction && teamProduction.phases) || [];
 
   const fabRunningDisplay = fmtReportDuration({
     ms: overviewTotals.fab_running_ms,
@@ -1685,11 +1945,21 @@ function renderTankReport(data) {
       : null) ||
     (teamProduction && teamProduction.member_breakdown) ||
     [];
+  const fabMemberById = new Map(
+    ((teamProduction && teamProduction.member_breakdown) || []).map((m) => [Number(m.employee_id), m])
+  );
+  const WF_SHORT = { phase: 'Phase-Based', simplified: 'Simplified' };
   const fabLaborTableRows = fabLaborSource
     .map(
       (m) => `<tr>
         <td>${escapeHtml(m.employee_name || '—')}</td>
         <td>${escapeHtml(m.team_name || '—')}</td>
+        <td>${escapeHtml(
+          ((fabMemberById.get(Number(m.employee_id)) || m).workflows || [])
+            .map((w) => WF_SHORT[w] || w)
+            .join(' + ') || '—'
+        )}</td>
+        <td>$${Number((fabMemberById.get(Number(m.employee_id)) || {}).estimated_cost || 0).toFixed(2)}</td>
         <td>${escapeHtml(
           m.total_display ||
             fmtReportDuration({
@@ -1732,8 +2002,8 @@ function renderTankReport(data) {
     : '<tr><td colspan="4" class="muted">No phase activity recorded.</td></tr>';
 
   const phaseBlocks =
-    teamProduction && (teamProduction.phases || []).length
-      ? teamProduction.phases
+    teamProduction && phasesForDisplay.length
+      ? phasesForDisplay
           .map((phase) => {
             const sessionRows = (phase.sessions || [])
               .map((s) => {
@@ -1788,6 +2058,71 @@ function renderTankReport(data) {
         </div>`;
           })
           .join('')
+      : '';
+
+  // Simplified Fabrication: production running time grouped by piece (+ employees who worked it).
+  const simplifiedBlock = fabWorkflow && fabWorkflow.simplified ? fabWorkflow.simplified : null;
+  const simplifiedPieceRows =
+    simplifiedBlock && (simplifiedBlock.pieces || []).length
+      ? simplifiedBlock.pieces
+          .map(
+            (p) => `<tr>
+          <td>Piece ${Number(p.piece_number) || 1}</td>
+          <td>${escapeHtml(p.running_display || '00:00')}</td>
+          <td>${escapeHtml(p.labor_display || '00:00')}</td>
+          <td>${escapeHtml(
+            (p.activities || [])
+              .map((a) => `${a.activity_name || a.activity_code} ${a.running_display || ''}`.trim())
+              .join(' · ') || '—'
+          )}</td>
+          <td>${escapeHtml(
+            (p.employees || []).map((e) => `${e.employee_name} (${e.total_display})`).join(', ') || '—'
+          )}</td>
+        </tr>`
+          )
+          .join('')
+      : '';
+  const simplifiedSectionHtml = showSimplifiedBreakdown
+    ? `<h5 class="tank-report-subsection-title" style="margin-top:14px">Simplified Fabrication — Running Time by Piece${
+        simplifiedBlock ? ` · ${escapeHtml(simplifiedBlock.running_display || '00:00')}` : ''
+      }</h5>
+       <div class="table-wrap">
+         <table class="tank-report-table">
+           <thead><tr><th>Piece</th><th>Production Running Time</th><th>Employee Labor</th><th>Activities</th><th>Employees</th></tr></thead>
+           <tbody>${
+             simplifiedPieceRows ||
+             '<tr><td colspan="5" class="muted">No Simplified Fabrication production recorded.</td></tr>'
+           }</tbody>
+         </table>
+       </div>`
+    : '';
+  const recon = fabWorkflow && fabWorkflow.reconciliation ? fabWorkflow.reconciliation : null;
+  const reconHtml = recon
+    ? `<h5 class="tank-report-subsection-title" style="margin-top:14px">Raw Session Totals vs Production Running Time</h5>
+       <div class="table-wrap"><table class="tank-report-table">
+         <thead><tr><th>Line</th><th>Time</th><th>Basis</th></tr></thead>
+         <tbody>
+           <tr><td>Phase-Based — raw session total</td><td>${escapeHtml(fabWorkflow.phase.raw_session_display || '00:00')}</td><td>Raw (may overlap)</td></tr>
+           <tr><td>Simplified — raw session total</td><td>${escapeHtml(fabWorkflow.simplified.raw_session_display || '00:00')}</td><td>Raw (may overlap)</td></tr>
+           <tr><td>Less: downtime inside sessions</td><td>-${escapeHtml(fmtReportDuration({ ms: recon.downtime_excluded_ms }))}</td><td>Deduction</td></tr>
+           <tr><td>Less: workflow overlap on the same piece</td><td>-${escapeHtml(fmtReportDuration({ ms: recon.overlap_removed_ms }))}</td><td>Deduction</td></tr>
+           <tr><td><strong>Production Running Time</strong></td><td><strong>${escapeHtml(fmtReportDuration({ ms: recon.production_running_ms }))}</strong></td><td>Deduplicated</td></tr>
+           <tr><td><strong>Employee Labor (combined)</strong></td><td><strong>${escapeHtml(fabWorkflow.combined.labor_display || '00:00')}</strong></td><td>Each employee counted once</td></tr>
+         </tbody></table></div>`
+    : '';
+  const mixedSummaryHtml =
+    fabMode === 'mixed' && fabWorkflow
+      ? `<div class="muted" style="margin-top:10px">Mixed-workflow tank — Phase-Based running ${escapeHtml(
+          fabWorkflow.phase.running_display
+        )} + Simplified running ${escapeHtml(
+          fabWorkflow.simplified.running_display
+        )}; combined Production Running Time ${escapeHtml(
+          fabWorkflow.combined.running_display
+        )} (overlap counted once). Combined Employee Labor ${escapeHtml(
+          fabWorkflow.combined.labor_display
+        )} (Phase-Based ${escapeHtml(fabWorkflow.phase.labor_display)}, Simplified ${escapeHtml(
+          fabWorkflow.simplified.labor_display
+        )}).</div>`
       : '';
 
   const pieceHistoryHtml = (data.piece_reports || []).length
@@ -1866,7 +2201,7 @@ function renderTankReport(data) {
       </div>`;
 
   const assemblyStatus = (() => {
-    const st = String(tank.status || '').toLowerCase();
+    const st = tankLifecycleKey(tank);
     if (st === 'removed_from_assembly') return 'Removed from Assembly';
     if (st === 'assembly_in_progress') return 'Assembly Working';
     if (st === 'ready_for_assembly') {
@@ -1884,8 +2219,7 @@ function renderTankReport(data) {
       return 'Testing';
     }
     if (st === 'rework_required') return 'Rework Required (returned from Testing / QA)';
-    if (st === 'ready_for_dome_install' || st === 'ready_for_final_completion') return 'Ready for Dome Install';
-    if (st === 'dome_installed') return 'Dome Installed';
+    if (st === 'ready_to_complete') return 'Ready to Complete';
     if (st === 'archived') return 'Complete';
     if (at && at.assembly_completed_at) return 'Assembly Complete';
     if (at && at.assembly_started_at) return 'Assembly Started';
@@ -2106,10 +2440,10 @@ function renderTankReport(data) {
             <h5 class="tank-report-subsection-title" style="margin-top:14px">FAB Labor by Employee</h5>
             <div class="table-wrap">
               <table class="tank-report-table">
-                <thead><tr><th>Employee</th><th>Team(s)</th><th>Time on tank</th></tr></thead>
+                <thead><tr><th>Employee</th><th>Team(s)</th><th>Workflow(s)</th><th>Est. labor cost</th><th>Time on tank (combined)</th></tr></thead>
                 <tbody>${
                   fabLaborTableRows ||
-                  '<tr><td colspan="3" class="muted">No FAB membership labor recorded.</td></tr>'
+                  '<tr><td colspan="5" class="muted">No FAB membership labor recorded.</td></tr>'
                 }</tbody>
               </table>
             </div>
@@ -2126,13 +2460,27 @@ function renderTankReport(data) {
                 : ''
             }
 
-            <h5 class="tank-report-subsection-title" style="margin-top:14px">Phase Summary</h5>
+            ${mixedSummaryHtml}
+            ${reconHtml}
+            ${simplifiedSectionHtml}
+            ${
+              showPhaseBreakdown
+                ? `<h5 class="tank-report-subsection-title" style="margin-top:14px">${
+                    fabMode === 'mixed' ? 'Phase-Based Fabrication — Phase Summary' : 'Phase Summary'
+                  }</h5>
             <div class="table-wrap">
               <table class="tank-report-table">
                 <thead><tr><th>Phase</th><th>Status</th><th>Time</th><th>Summary</th></tr></thead>
                 <tbody>${phaseSummaryRows}</tbody>
               </table>
-            </div>
+            </div>`
+                : ''
+            }
+            ${
+              fabMode === 'simplified' && phaseBlocks
+                ? '<h5 class="tank-report-subsection-title" style="margin-top:14px">Simplified Fabrication Sessions</h5>'
+                : ''
+            }
             ${phaseBlocks}
 
             <h5 class="tank-report-subsection-title" style="margin-top:14px">Piece History</h5>
@@ -3518,6 +3866,7 @@ if (btnAddTank) btnAddTank.addEventListener('click', () => void createTank());
 if (tankSearch) tankSearch.addEventListener('input', () => void loadTanks());
 if (btnClearTankSearch) btnClearTankSearch.addEventListener('click', () => clearTankSearch());
 if (tankStatusFilter) tankStatusFilter.addEventListener('change', () => void loadTanks());
+if (tankDeptFilter) tankDeptFilter.addEventListener('change', () => void loadTanks());
 if (btnPrintSelectedTanks) btnPrintSelectedTanks.addEventListener('click', () => printSelectedTanks());
 if (btnPrintAllTanks) btnPrintAllTanks.addEventListener('click', () => printAllTanks());
 if (btnSelectAllTanks || document.getElementById('tankSelectAll')) {
@@ -3536,6 +3885,16 @@ if (btnSelectAllTanks || document.getElementById('tankSelectAll')) {
       toggleAll();
     });
   }
+}
+if (btnConfirmAddDome) btnConfirmAddDome.addEventListener('click', () => void confirmAddDome());
+if (btnCancelAddDome) btnCancelAddDome.addEventListener('click', () => closeAddDomeDialog());
+if (btnCloseAddDome) btnCloseAddDome.addEventListener('click', () => closeAddDomeDialog());
+if (addDomePiece) addDomePiece.addEventListener('change', updateAddDomeConfirm);
+if (addDomeSelect) addDomeSelect.addEventListener('change', updateAddDomeConfirm);
+if (addDomeBackdrop) {
+  addDomeBackdrop.addEventListener('click', (e) => {
+    if (e.target === addDomeBackdrop) closeAddDomeDialog();
+  });
 }
 if (btnConfirmRemoveDome) btnConfirmRemoveDome.addEventListener('click', () => void confirmRemoveDome());
 if (btnCancelRemoveDome) btnCancelRemoveDome.addEventListener('click', () => closeRemoveDomeDialog());
