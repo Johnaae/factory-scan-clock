@@ -1522,10 +1522,12 @@ async function startFabProduction(tankNumber, pieceNumber) {
       fabWarn((data && data.message) || 'Could not start Fabrication production.');
       return;
     }
-    pendingTank = tank;
-    pendingPiece = piece;
-    fabWarn(data.confirmation_line || 'Fabrication Production started.');
+    // Reset progressive form so the operator can immediately scan another tank or piece
+    // while active production cards remain visible below.
+    resetFabSelectionForm();
+    fabWarn(data.confirmation_line || 'Fabrication Production started.', 'success');
     await loadConfig();
+    renderFabSimplifiedUi();
   } finally {
     fabStartBusy = false;
   }
@@ -1556,7 +1558,9 @@ async function addFabPendingEmployeeFromSelect() {
       return;
     }
     fabManagingEmployees = false;
+    resetFabSelectionForm();
     await loadConfig();
+    renderFabSimplifiedUi();
     return;
   }
   if (!fabPendingEmployeeIds.some((x) => Number(x) === id)) fabPendingEmployeeIds.push(id);
@@ -1574,6 +1578,14 @@ async function fabCardAction(action, tankId, piece, tankNumber) {
     return;
   }
   if (action === 'manage_employees') {
+    const targetCard = (fabProductionCards || []).find(
+      (c) => Number(c.tank_id) === Number(tankId) && Number(c.piece_number) === Number(piece)
+    );
+    if (targetCard && !targetCard.labor_started && Array.isArray(targetCard.workers)) {
+      fabPendingEmployeeIds = targetCard.workers
+        .map((w) => Number(w.employee_id || w.id))
+        .filter((n) => Number.isInteger(n) && n > 0);
+    }
     fabManagingEmployees = true;
     renderFabProgressiveSteps();
     if (els.fabEmployeeSelect) els.fabEmployeeSelect.focus();

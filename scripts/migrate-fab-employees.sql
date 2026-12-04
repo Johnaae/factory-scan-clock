@@ -25,8 +25,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_fab_tank_workers_open_tank_piece_emp
   ON fab_tank_workers (tank_id, piece_number, employee_id)
   WHERE left_at IS NULL;
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_fab_tank_workers_open_emp
-  ON fab_tank_workers (employee_id)
+DROP INDEX IF EXISTS idx_fab_tank_workers_open_emp;
+
+CREATE INDEX IF NOT EXISTS idx_fab_tank_workers_open_emp_machine
+  ON fab_tank_workers (employee_id, machine_id)
   WHERE left_at IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_fab_tank_workers_machine

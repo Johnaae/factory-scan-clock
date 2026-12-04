@@ -412,16 +412,20 @@ function createFabEmployees(pool, deps = {}) {
     }));
   }
 
-  async function findOpenAssignmentForEmployee(employeeId, client = pool) {
-    const { rows } = await client.query(
-      `SELECT w.*, t.tank_number, e.name AS employee_name, e.code AS employee_code
+  async function findOpenAssignmentForEmployee(employeeId, client = pool, opts = {}) {
+    const params = [Number(employeeId)];
+    let sql = `SELECT w.*, t.tank_number, m.name AS machine_name, e.name AS employee_name, e.code AS employee_code
        FROM fab_tank_workers w
        JOIN tanks t ON t.id = w.tank_id
+       JOIN machines m ON m.id = w.machine_id
        JOIN employees e ON e.id = w.employee_id
-       WHERE w.employee_id = $1 AND w.left_at IS NULL
-       LIMIT 1`,
-      [Number(employeeId)]
-    );
+       WHERE w.employee_id = $1 AND w.left_at IS NULL`;
+    if (opts && opts.excludeMachineId != null) {
+      params.push(Number(opts.excludeMachineId));
+      sql += ` AND w.machine_id <> $${params.length}`;
+    }
+    sql += ` LIMIT 1`;
+    const { rows } = await client.query(sql, params);
     return rows[0] || null;
   }
 
@@ -621,11 +625,12 @@ function createFabEmployees(pool, deps = {}) {
       });
 
       // Cross-workflow: a previous End Shift on another machine re-stages its crew (no labor). Once
-      // that production is safely ended, this machine may take the piece over (history is kept).
+      // that production is safely ended, this machine may take the piece/employee over (history is kept).
+      // Keep any NOT STARTED carry-over cards on THIS same machine intact so multi-card crews keep them.
       await compat.releaseCarryOverWorkers(client, { tankId: tankRow.id, pieceNumber: piece, exceptMachineId: machine.id });
       await compat.releaseCarryOverWorkers(client, {
         employeeIds: ids,
-        exceptCard: { tankId: tankRow.id, pieceNumber: piece, machineId: machine.id },
+        exceptMachineId: machine.id,
       });
 
       // Block confirm if another machine has active FAB workers on this tank+piece.
@@ -710,8 +715,10 @@ function createFabEmployees(pool, deps = {}) {
             body: { ok: false, error: 'unknown_employee', message: 'Employee not found or inactive.' },
           };
         }
-        const openElse = await findOpenAssignmentForEmployee(empId, client);
-        if (openElse && (Number(openElse.tank_id) !== Number(tankRow.id) || Number(openElse.piece_number) !== piece)) {
+        const openElse = await findOpenAssignmentForEmployee(empId, client, {
+          excludeMachineId: machine.id,
+        });
+        if (openElse) {
           await client.query('ROLLBACK');
           return {
             ok: false,
@@ -719,7 +726,7 @@ function createFabEmployees(pool, deps = {}) {
             body: {
               ok: false,
               error: 'employee_busy',
-              message: `${empRows[0].name} is already confirmed on tank ${openElse.tank_number} piece ${openElse.piece_number}.`,
+              message: `${empRows[0].name} is already working on ${openElse.machine_name || 'another machine'} (tank ${openElse.tank_number} piece ${openElse.piece_number}).`,
             },
           };
         }
@@ -800,7 +807,7 @@ function createFabEmployees(pool, deps = {}) {
       }
       await compat.releaseCarryOverWorkers(client, {
         employeeIds: [empId],
-        exceptCard: { tankId: tid, pieceNumber: piece, machineId: machine.id },
+        exceptMachineId: machine.id,
       });
       const legacyOnPiece = await compat.findOpenSessionOnPiece(client, tid, piece, machine.id);
       if (legacyOnPiece) {
@@ -829,7 +836,22 @@ function createFabEmployees(pool, deps = {}) {
           },
         };
       }
-      const openElse = await findOpenAssignmentForEmployee(empId, client);
+      const existingOnCard = await loadOpenWorkers(tid, piece, machine.id, client);
+      if (existingOnCard.some((w) => Number(w.employee_id) === empId)) {
+        await client.query('ROLLBACK');
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'already_assigned',
+            message: `${empRows[0].name} is already assigned to this piece.`,
+          },
+        };
+      }
+      const openElse = await findOpenAssignmentForEmployee(empId, client, {
+        excludeMachineId: machine.id,
+      });
       if (openElse) {
         await client.query('ROLLBACK');
         return {
@@ -838,7 +860,7 @@ function createFabEmployees(pool, deps = {}) {
           body: {
             ok: false,
             error: 'employee_busy',
-            message: `${empRows[0].name} is already on tank ${openElse.tank_number} piece ${openElse.piece_number}.`,
+            message: `${empRows[0].name} is already working on ${openElse.machine_name || 'another machine'} (tank ${openElse.tank_number} piece ${openElse.piece_number}).`,
           },
         };
       }
