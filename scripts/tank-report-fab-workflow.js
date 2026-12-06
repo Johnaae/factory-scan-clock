@@ -168,7 +168,11 @@ function fabWorkflowExport(data) {
       estimated_cost: money(m.estimated_cost),
     };
   });
-  out.totals.estimated_cost = money(out.employees.reduce((s, e) => s + e.estimated_cost, 0));
+  const empSumCost = money(out.employees.reduce((s, e) => s + e.estimated_cost, 0));
+  out.totals.estimated_cost =
+    tp.total_estimated_labor_cost != null ? money(tp.total_estimated_labor_cost) : empSumCost;
+  out.totals.raw_session_estimated_cost =
+    tp.raw_session_estimated_labor_cost != null ? money(tp.raw_session_estimated_labor_cost) : null;
   return out;
 }
 

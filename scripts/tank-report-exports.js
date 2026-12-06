@@ -259,17 +259,17 @@ function overviewFields(data) {
     total_running: formatDurationHm({
       ms: totals.fab_running_ms != null ? totals.fab_running_ms : teamProduction.total_running_ms,
       hours: totalRunningHours,
-      display: totals.fab_running_display || teamProduction.total_running_display || tank.duration_display,
+      display: totals.fab_running_display || teamProduction.total_running_display || '0h 0m',
     }),
     total_running_hours: numericHours({
       ms: totals.fab_running_ms != null ? totals.fab_running_ms : teamProduction.total_running_ms,
       hours: totalRunningHours,
     }),
     duration: formatDurationHm({
+      ms: tank.duration_ms != null ? Number(tank.duration_ms) : null,
       display: tank.duration_display,
-      hours: totalRunningHours,
-      ms: teamProduction.total_running_ms,
     }),
+    duration_hours: numericHours({ ms: tank.duration_ms }),
     configured_pieces: tank.piece_count != null ? Number(tank.piece_count) : pieces.length || '',
     completed_pieces: completedPieces,
     current_phase: meta.current_phase || '',
@@ -632,8 +632,8 @@ function buildTankReportCsv(data) {
       started_at: overview.started_at,
       ended_at: overview.completed_at,
       end_display: fmtWhen(overview.completed_at),
-      duration: overview.duration || overview.total_running,
-      duration_hours: overview.total_running_hours,
+      duration: overview.duration || tank.duration_display || '',
+      duration_hours: overview.duration_hours != null ? overview.duration_hours : '',
       status: overview.status,
     });
   } else {
@@ -722,6 +722,7 @@ async function buildTankReportXlsxBuffer(data) {
     { header: 'Field', key: 'field', width: 28 },
     { header: 'Value', key: 'value', width: 48 },
   ];
+  const tpFab = (data && data.team_production) || {};
   for (const [field, value] of [
     ['Winding Machine', overview.machine],
     ['FAB Team', overview.team],
@@ -730,6 +731,18 @@ async function buildTankReportXlsxBuffer(data) {
     ['FAB Running Hours (decimal)', overview.fab_running_hours],
     ['FAB Labor Time', overview.fab_labor],
     ['FAB Labor Hours (decimal)', overview.fab_labor_hours],
+    [
+      'FAB Labor Cost (deduplicated)',
+      tpFab.total_estimated_labor_cost != null
+        ? numericMoney(tpFab.total_estimated_labor_cost)
+        : fabWf.totals.estimated_cost,
+    ],
+    [
+      'Raw Session Labor Cost (un-deduplicated reference)',
+      tpFab.raw_session_estimated_labor_cost != null
+        ? numericMoney(tpFab.raw_session_estimated_labor_cost)
+        : '',
+    ],
     ['FAB Downtime Total', overview.downtime_total],
   ]) {
     sheetFabSummary.addRow({ field, value: dash(value) });

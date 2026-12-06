@@ -11,6 +11,7 @@
  */
 
 const { DOME_DIAMETERS_FT, DOME_TYPES, PHASE3_DOME_RELATIONS } = require('./phase3-schema-sql');
+const { createFabWorkflowCompat, isInternalFabTeamBarcode } = require('./fab-workflow-compat');
 
 const DOME_INSTALL_PHASE = { code: 'DOME_INSTALL', label: 'Dome Install' };
 const READY_RECHECK_MS = 60000;
@@ -170,6 +171,77 @@ function createPhase3Dome(pool, helpers = {}) {
   const onBulkheadLunch = helpers.onBulkheadLunch || null;
   const onBulkheadResume = helpers.onBulkheadResume || null;
   const onBulkheadEndShift = helpers.onBulkheadEndShift || null;
+  const fabCompat = createFabWorkflowCompat(pool);
+
+  async function isSimplifiedInstallContext(client, machine, teamId, teamBarcode) {
+    if (machine && Number(machine.fab_simplified) === 1) return true;
+    if (isInternalFabTeamBarcode(teamBarcode)) return true;
+    if (teamId != null) {
+      const tr = await client.query(`SELECT barcode FROM teams WHERE id = $1 LIMIT 1`, [Number(teamId)]);
+      if (tr.rows[0] && isInternalFabTeamBarcode(tr.rows[0].barcode)) return true;
+    }
+    return false;
+  }
+
+  async function loadCardWorkersForInstall(client, tankId, machineId, pieceNumber, fallbackEmployeeIds = []) {
+    if (await fabCompat.fabWorkersTableExists(client)) {
+      const wRes = await fabCompat.optionalQuery(
+        client,
+        `SELECT w.employee_id, e.code AS employee_code, e.name AS employee_name,
+                COALESCE(e.hourly_rate, w.hourly_rate, 0) AS hourly_rate
+         FROM fab_tank_workers w
+         JOIN employees e ON e.id = w.employee_id
+         WHERE w.tank_id = $1 AND w.machine_id = $2 AND w.piece_number = $3
+           AND w.left_at IS NULL
+           AND NOT (w.session_id IS NULL AND w.assigned_by = $4)
+         ORDER BY w.assigned_at ASC, w.id ASC`,
+        [Number(tankId), Number(machineId), Number(pieceNumber), fabCompat.CARRY_OVER_SOURCE]
+      );
+      if (wRes.ok && wRes.rows.length) {
+        const seen = new Set();
+        return wRes.rows.filter((r) => {
+          const eid = Number(r.employee_id);
+          if (seen.has(eid)) return false;
+          seen.add(eid);
+          return true;
+        });
+      }
+    }
+    const ids = parseIdList(fallbackEmployeeIds);
+    if (!ids.length) return [];
+    const { rows } = await client.query(
+      `SELECT id AS employee_id, code AS employee_code, name AS employee_name, COALESCE(hourly_rate, 0) AS hourly_rate
+       FROM employees WHERE id = ANY($1::bigint[]) AND COALESCE(is_active, 1) = 1
+       ORDER BY LOWER(name), id`,
+      [ids]
+    );
+    return rows;
+  }
+
+  async function closeInstallFabWorkers(client, tankId, machineId, pieceNumber, teamId, endTs, reason) {
+    if (!tankId || !machineId) return;
+    await fabCompat.optionalQuery(
+      client,
+      `UPDATE fab_tank_workers
+       SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
+       WHERE tank_id = $2 AND machine_id = $3 AND piece_number = $4 AND left_at IS NULL`,
+      [endTs, Number(tankId), Number(machineId), Number(pieceNumber) || 1]
+    );
+    if (teamId != null) {
+      await fabCompat.optionalQuery(
+        client,
+        `UPDATE employee_team_memberships
+         SET left_at = $1::timestamptz, reason = COALESCE(reason, $4)
+         WHERE team_id = $2 AND left_at IS NULL AND source = 'fab_kiosk'
+           AND NOT EXISTS (
+             SELECT 1 FROM fab_tank_workers w
+             WHERE w.machine_id = $3 AND w.employee_id = employee_team_memberships.employee_id
+               AND w.left_at IS NULL AND w.session_id IS NOT NULL
+           )`,
+        [endTs, Number(teamId), Number(machineId), reason || 'dome_install_finish']
+      );
+    }
+  }
 
   let readyCache = { value: false, checkedAt: 0 };
 
@@ -2193,18 +2265,27 @@ function createPhase3Dome(pool, helpers = {}) {
       if (Number(s.machine_id) !== Number(machineId)) continue;
       if (piece != null && Number(s.piece_number || 1) !== piece) continue;
       if (String(s.activity_code || '').toUpperCase() === 'DOME_INSTALL') continue;
-      // Close open downtime intervals on this session first.
+      const endTs = s.status === 'stopped' && s.stopped_at ? s.stopped_at : ts;
+      // Close open downtime & pause intervals on this session first.
       const { rows: dt } = await client.query(
         `SELECT id, started_at FROM downtime_intervals WHERE session_id = $1 AND ended_at IS NULL`,
         [s.id]
       );
       for (const d of dt) {
-        const ms = Math.max(0, new Date(ts).getTime() - new Date(d.started_at).getTime());
+        const ms = Math.max(0, new Date(endTs).getTime() - new Date(d.started_at).getTime());
         await client.query(
           `UPDATE downtime_intervals SET ended_at = $1::timestamptz, duration_ms = $2 WHERE id = $3`,
-          [ts, ms, d.id]
+          [endTs, ms, d.id]
         );
       }
+      await fabCompat.optionalQuery(
+        client,
+        `UPDATE machine_session_pauses
+         SET ended_at = GREATEST(started_at, $1::timestamptz),
+             duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000))::bigint
+         WHERE session_id = $2 AND ended_at IS NULL`,
+        [endTs, Number(s.id)]
+      );
       if (s.status === 'stopped' && s.stopped_at) {
         await client.query(
           `UPDATE machine_sessions SET status = 'finished', finished_at = stopped_at, updated_at = $1::timestamptz WHERE id = $2`,
@@ -2266,6 +2347,10 @@ function createPhase3Dome(pool, helpers = {}) {
         return errResult(409, 'dome_unavailable', `Dome ${dome.dome_number} is no longer available. Select a different dome.`);
       }
       const ts = nowIso();
+      const simplified = await isSimplifiedInstallContext(client, machine, assignment.team_id, assignment.team_barcode);
+      const cardWorkers = simplified
+        ? await loadCardWorkersForInstall(client, tank.id, machine.id, pieceNumber, body.employee_ids || [])
+        : [];
       await finalizeOpenFabSessionsOnMachine(client, machine.id, openSessions, ts, pieceNumber);
       const { rows: pieceRows } = await client.query(
         `SELECT id FROM tank_pieces WHERE tank_id = $1 AND piece_number = $2`,
@@ -2284,6 +2369,32 @@ function createPhase3Dome(pool, helpers = {}) {
         domeNumber: dome.dome_number,
         ts,
       });
+      if (simplified && cardWorkers.length && (await fabCompat.fabWorkersTableExists(client))) {
+        await fabCompat.optionalQuery(
+          client,
+          `UPDATE fab_tank_workers
+           SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
+           WHERE tank_id = $2 AND machine_id = $3 AND piece_number = $4 AND left_at IS NULL`,
+          [ts, tank.id, machine.id, pieceNumber]
+        );
+        for (const w of cardWorkers) {
+          await fabCompat.optionalQuery(
+            client,
+            `INSERT INTO fab_tank_workers
+               (tank_id, machine_id, piece_number, employee_id, status, assigned_at, session_id, assigned_by, hourly_rate)
+             VALUES ($1, $2, $3, $4, 'assigned', $5::timestamptz, $6, 'dome_install', $7)`,
+            [
+              Number(tank.id),
+              Number(machine.id),
+              pieceNumber,
+              Number(w.employee_id),
+              ts,
+              sessionId,
+              Math.round((Number(w.hourly_rate) || 0) * 100) / 100,
+            ]
+          );
+        }
+      }
       const { rows: ins } = await client.query(
         `INSERT INTO dome_installations
            (dome_id, tank_id, tank_number, piece_number, piece_id, machine_id, team_id, status, current_session_id,
@@ -2311,29 +2422,46 @@ function createPhase3Dome(pool, helpers = {}) {
         tank_number: tank.tank_number,
         piece_number: pieceNumber,
         dome: mapDome(dome),
+        simplified,
+        card_workers: cardWorkers,
         message: `Dome Install started — Dome ${dome.dome_number} on Tank ${tank.tank_number} Piece ${pieceNumber}.`,
       });
     });
     if (result.ok) {
-      await phase1.snapshotSessionTeamMembers(result.body.session_id, assignment.team_id);
+      await phase1.snapshotSessionTeamMembers(
+        result.body.session_id,
+        assignment.team_id,
+        result.body.simplified ? { workers: result.body.card_workers || [] } : {}
+      );
+      delete result.body.simplified;
+      delete result.body.card_workers;
       await phase1.setMachineActiveTank(machine.id, result.body.tank_id);
     }
     return result;
   }
 
   async function closeInstallSession(client, sessionId, ts) {
-    if (!sessionId) return;
+    if (!sessionId) return ts;
     const { rows } = await client.query(`SELECT id, status, stopped_at FROM machine_sessions WHERE id = $1 FOR UPDATE`, [sessionId]);
     const s = rows[0];
-    if (!s || (s.status !== 'running' && s.status !== 'stopped')) return;
+    if (!s || (s.status !== 'running' && s.status !== 'stopped')) return ts;
+    const endTs = s.status === 'stopped' && s.stopped_at ? s.stopped_at : ts;
     const { rows: dt } = await client.query(
       `SELECT id, started_at FROM downtime_intervals WHERE session_id = $1 AND ended_at IS NULL`,
       [sessionId]
     );
     for (const d of dt) {
-      const ms = Math.max(0, new Date(ts).getTime() - new Date(d.started_at).getTime());
-      await client.query(`UPDATE downtime_intervals SET ended_at = $1::timestamptz, duration_ms = $2 WHERE id = $3`, [ts, ms, d.id]);
+      const ms = Math.max(0, new Date(endTs).getTime() - new Date(d.started_at).getTime());
+      await client.query(`UPDATE downtime_intervals SET ended_at = $1::timestamptz, duration_ms = $2 WHERE id = $3`, [endTs, ms, d.id]);
     }
+    await fabCompat.optionalQuery(
+      client,
+      `UPDATE machine_session_pauses
+       SET ended_at = GREATEST(started_at, $1::timestamptz),
+           duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000))::bigint
+       WHERE session_id = $2 AND ended_at IS NULL`,
+      [endTs, Number(sessionId)]
+    );
     if (s.status === 'stopped' && s.stopped_at) {
       await client.query(
         `UPDATE machine_sessions SET status = 'finished', finished_at = stopped_at, updated_at = $1::timestamptz WHERE id = $2`,
@@ -2345,6 +2473,7 @@ function createPhase3Dome(pool, helpers = {}) {
         [ts, sessionId]
       );
     }
+    return endTs;
   }
 
   async function lockInstallForMachine(client, machine, installationId) {
@@ -2375,7 +2504,16 @@ function createPhase3Dome(pool, helpers = {}) {
       if (error) return error;
       const dome = await lockDome(client, inst.dome_id);
       const ts = nowIso();
-      await closeInstallSession(client, inst.current_session_id, ts);
+      const endTs = await closeInstallSession(client, inst.current_session_id, ts);
+      await closeInstallFabWorkers(
+        client,
+        inst.tank_id,
+        machine.id,
+        inst.piece_number,
+        inst.team_id,
+        endTs,
+        'dome_install_finish'
+      );
       await client.query(
         `UPDATE dome_installations SET status = 'installed', finished_at = $2::timestamptz, updated_at = $2::timestamptz WHERE id = $1`,
         [inst.id, ts]
@@ -2453,7 +2591,16 @@ function createPhase3Dome(pool, helpers = {}) {
       );
       const curStatus = curTank[0] ? curTank[0].status : null;
       const fabPath = Boolean(curTank[0]) && !isDomeTankStatus(curStatus) && normalizeTankStatusKey(curStatus) !== 'dome_installed';
-      await closeInstallSession(client, inst.current_session_id, ts);
+      const endTs = await closeInstallSession(client, inst.current_session_id, ts);
+      await closeInstallFabWorkers(
+        client,
+        inst.tank_id,
+        machine.id,
+        inst.piece_number,
+        inst.team_id,
+        endTs,
+        'dome_install_cancel'
+      );
       await client.query(
         `UPDATE dome_installations SET status = 'cancelled', cancelled_at = $2::timestamptz, cancel_reason = $3,
                 updated_at = $2::timestamptz WHERE id = $1`,
@@ -2888,8 +3035,18 @@ function createPhase3Dome(pool, helpers = {}) {
       return okResult({ resumed, session_ids: sessionIds });
     });
     const body = result.ok ? result.body : { resumed: [], session_ids: [] };
+    const simplified = await isSimplifiedInstallContext(
+      pool,
+      machine,
+      assignment.team_id,
+      assignment.team_barcode
+    );
     for (const sid of body.session_ids) {
-      await phase1.snapshotSessionTeamMembers(sid, assignment.team_id);
+      await phase1.snapshotSessionTeamMembers(
+        sid,
+        assignment.team_id,
+        simplified ? { workers: [] } : {}
+      );
     }
     return { resumed: body.resumed, session_ids: body.session_ids };
   }

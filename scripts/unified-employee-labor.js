@@ -5,86 +5,12 @@
  * + Phase 3 (dome shop) + optional scan-clock intervals. Overlaps are merged (union), never summed.
  */
 
+const canon = require('./canonical-fab-labor');
+
 function createUnifiedEmployeeLabor(pool, helpers = {}) {
   const nowIso = helpers.nowIso || (() => new Date().toISOString());
-  const mergeIntervalsMs =
-    helpers.mergeIntervalsMs ||
-    function defaultMerge(intervals) {
-      const list = intervals || [];
-      let flat = 0;
-      for (const iv of list) {
-        if (iv && Number.isFinite(iv.flat_ms) && iv.flat_ms > 0) flat += Number(iv.flat_ms);
-      }
-      const sorted = list
-        .filter(
-          (iv) =>
-            iv &&
-            !Number.isFinite(iv.flat_ms) &&
-            Number.isFinite(iv.start) &&
-            Number.isFinite(iv.end) &&
-            iv.end > iv.start
-        )
-        .map((iv) => ({ start: iv.start, end: iv.end }))
-        .sort((a, b) => a.start - b.start || a.end - b.end);
-      if (!sorted.length) return flat;
-      let total = 0;
-      let curStart = sorted[0].start;
-      let curEnd = sorted[0].end;
-      for (let i = 1; i < sorted.length; i += 1) {
-        const iv = sorted[i];
-        if (iv.start <= curEnd) {
-          curEnd = Math.max(curEnd, iv.end);
-        } else {
-          total += curEnd - curStart;
-          curStart = iv.start;
-          curEnd = iv.end;
-        }
-      }
-      total += curEnd - curStart;
-      return total + flat;
-    };
-  const mergeIntervals =
-    helpers.mergeIntervals ||
-    function defaultMergeList(intervals) {
-      const list = intervals || [];
-      const flats = list.filter((iv) => iv && Number.isFinite(iv.flat_ms) && iv.flat_ms > 0);
-      const sorted = list
-        .filter(
-          (iv) =>
-            iv &&
-            !Number.isFinite(iv.flat_ms) &&
-            Number.isFinite(iv.start) &&
-            Number.isFinite(iv.end) &&
-            iv.end > iv.start
-        )
-        .map((iv) => ({
-          start: iv.start,
-          end: iv.end,
-          source: iv.source || null,
-        }))
-        .sort((a, b) => a.start - b.start || a.end - b.end);
-      const out = flats.map((iv) => ({
-        start: null,
-        end: null,
-        flat_ms: Number(iv.flat_ms),
-        source: iv.source || 'corrected',
-      }));
-      if (!sorted.length) return out;
-      let cur = { ...sorted[0] };
-      for (let i = 1; i < sorted.length; i += 1) {
-        const iv = sorted[i];
-        if (iv.start <= cur.end) {
-          cur.end = Math.max(cur.end, iv.end);
-          if (iv.source && cur.source && iv.source !== cur.source) cur.source = 'merged';
-          else if (iv.source && !cur.source) cur.source = iv.source;
-        } else {
-          out.push(cur);
-          cur = { ...iv };
-        }
-      }
-      out.push(cur);
-      return out;
-    };
+  const mergeIntervalsMs = helpers.mergeIntervalsMs || canon.mergeIntervalsMs;
+  const mergeIntervals = helpers.mergeIntervals || canon.mergeIntervalList;
   const roundHours2 =
     helpers.roundHours2 || ((n) => Math.round((Number(n) || 0) * 100) / 100);
   const formatXhYmFromMs =
@@ -186,11 +112,23 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
       if (corr) {
         const fullMs = Math.max(0, leaveMs - joinMs);
         const clippedMs = end - start;
-        intervals.push({
-          flat_ms: corrEffectiveClipped(fullMs, clippedMs, corr),
-          source: 'phase2',
-          stage,
-        });
+        const adjMs = corrEffectiveClipped(fullMs, clippedMs, corr);
+        const alloc = canon.allocateCorrectedIntervals(
+          [{ start, end }],
+          adjMs,
+          0,
+          { source: 'phase2', stage }
+        );
+        for (const aiv of alloc.intervals) intervals.push(aiv);
+        if (alloc.extraFlatItem) {
+          intervals.push({
+            flat_ms: alloc.extraFlatItem.duration_ms,
+            spanStart: alloc.extraFlatItem.spanStart,
+            spanEnd: alloc.extraFlatItem.spanEnd,
+            source: 'phase2',
+            stage,
+          });
+        }
       } else {
         intervals.push({
           start,
@@ -225,6 +163,22 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
     const raw = await collectEmployeeLaborIntervals(employeeId, bounds, closeMs);
     const merged = mergeIntervals(raw);
     const totalMs = mergeIntervalsMs(merged);
+
+    // Production-only intervals (excludes timeclock scan_logs) + historical-rate cost summary.
+    const productionRaw = raw.filter((iv) => iv && iv.source !== 'scan');
+    let fallbackRate = opts.fallbackRate != null ? Number(opts.fallbackRate) : null;
+    if (fallbackRate == null) {
+      try {
+        const { rows } = await pool.query(`SELECT COALESCE(hourly_rate, 0) AS hourly_rate FROM employees WHERE id = $1`, [
+          Number(employeeId),
+        ]);
+        fallbackRate = rows[0] ? Number(rows[0].hourly_rate) || 0 : 0;
+      } catch (_err) {
+        fallbackRate = 0;
+      }
+    }
+    const prodCostSummary = canon.summarizeRateAndCost(productionRaw, [], fallbackRate || 0);
+
     return {
       employee_id: Number(employeeId),
       from: fromIso,
@@ -234,6 +188,43 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
       total_ms: totalMs,
       total_display: formatXhYmFromMs(totalMs),
       total_hours: roundHours2(totalMs / 3600000),
+      production_ms: prodCostSummary.totalMs,
+      production_display: formatXhYmFromMs(prodCostSummary.totalMs),
+      production_hours: roundHours2(prodCostSummary.totalMs / 3600000),
+      production_hourly_rate: prodCostSummary.hourly_rate,
+      production_estimated_cost: prodCostSummary.estimated_cost,
+    };
+  }
+
+  async function getEmployeeProductionLaborSummary(employeeId, fromIso, toIso, opts = {}) {
+    const closeMs = opts.closeMs != null ? opts.closeMs : Date.now();
+    const bounds = { startIso: fromIso, endIso: toIso };
+    const phase1 = await collectPhase1Intervals(employeeId, bounds, closeMs);
+    const phase2 = await collectPhase2LaborIntervals(employeeId, bounds, closeMs);
+    const dome = await collectDomeIntervals(employeeId, bounds, closeMs);
+    const raw = [...phase1, ...phase2, ...dome];
+    let fallbackRate = opts.fallbackRate != null ? Number(opts.fallbackRate) : null;
+    if (fallbackRate == null) {
+      try {
+        const { rows } = await pool.query(`SELECT COALESCE(hourly_rate, 0) AS hourly_rate FROM employees WHERE id = $1`, [
+          Number(employeeId),
+        ]);
+        fallbackRate = rows[0] ? Number(rows[0].hourly_rate) || 0 : 0;
+      } catch (_err) {
+        fallbackRate = 0;
+      }
+    }
+    const summary = canon.summarizeRateAndCost(raw, [], fallbackRate || 0);
+    return {
+      employee_id: Number(employeeId),
+      from: fromIso,
+      to: toIso,
+      intervals: mergeIntervals(raw),
+      total_ms: summary.totalMs,
+      total_display: formatXhYmFromMs(summary.totalMs),
+      total_hours: roundHours2(summary.totalMs / 3600000),
+      hourly_rate: summary.hourly_rate,
+      estimated_cost: summary.estimated_cost,
     };
   }
 
@@ -426,6 +417,7 @@ function createUnifiedEmployeeLabor(pool, helpers = {}) {
     collectPhase2LaborIntervals,
     collectEmployeeLaborIntervals,
     getEmployeeUnifiedLaborIntervals,
+    getEmployeeProductionLaborSummary,
     getEmployeeUnifiedLaborMs,
     getEmployeeUnifiedLaborHoursForDay,
     getEmployeeUnifiedLaborWeekHours,

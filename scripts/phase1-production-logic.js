@@ -6,6 +6,7 @@ const {
   sessionWorkflowKind,
   FAB_WORKFLOW_LABEL,
 } = require('./fab-workflow-compat');
+const canon = require('./canonical-fab-labor');
 
 /** Winding Machine Phase 1 — phases, alerts, sessions. */
 const WINDING_PHASES = [
@@ -435,15 +436,36 @@ function createPhase1ProductionLogic(deps) {
     if (!session) return 0;
     const startMs = new Date(session.started_at).getTime();
     if (Number.isNaN(startMs)) return 0;
+    let endMs = nowMs;
     if (session.status === 'finished' && session.finished_at) {
-      const endMs = new Date(session.finished_at).getTime();
-      return Number.isNaN(endMs) ? 0 : Math.max(0, endMs - startMs);
+      endMs = new Date(session.finished_at).getTime();
+    } else if (session.status === 'stopped' && session.stopped_at) {
+      endMs = new Date(session.stopped_at).getTime();
     }
-    if (session.status === 'stopped' && session.stopped_at) {
-      const stopMs = new Date(session.stopped_at).getTime();
-      return Number.isNaN(stopMs) ? 0 : Math.max(0, stopMs - startMs);
+    if (Number.isNaN(endMs) || endMs <= startMs) return 0;
+    let pausedMs = 0;
+    if (Array.isArray(session._pauses)) {
+      pausedMs = canon.computeSessionPausedMs(session, session._pauses, nowMs);
+    } else if (session.paused_ms != null && Number.isFinite(Number(session.paused_ms))) {
+      pausedMs = Math.max(0, Number(session.paused_ms));
     }
-    return Math.max(0, nowMs - startMs);
+    return Math.max(0, endMs - startMs - pausedMs);
+  }
+
+  async function attachPausesToSessions(rows) {
+    const list = (rows || []).filter(Boolean);
+    if (!list.length) return list;
+    const pausesMap = await canon.loadSessionPausesMap(
+      pool,
+      list.map((r) => Number(r.id))
+    );
+    const now = Date.now();
+    for (const r of list) {
+      const pauses = pausesMap.get(Number(r.id)) || [];
+      r._pauses = pauses;
+      r.paused_ms = canon.computeSessionPausedMs(r, pauses, now);
+    }
+    return list;
   }
 
   function formatElapsedDisplay(ms) {
@@ -534,6 +556,7 @@ function createPhase1ProductionLogic(deps) {
     // Optional Fabrication-workflow filter ('phase' | 'simplified'); default = all sessions (unchanged).
     const wfFilter = opts.workflow === 'phase' || opts.workflow === 'simplified' ? opts.workflow : null;
     const rows = wfFilter ? allRows.filter((r) => sessionWorkflowKind(r) === wfFilter) : allRows;
+    await attachPausesToSessions(rows);
     let noteRows = [];
     try {
       const noteParams = [tid];
@@ -689,6 +712,7 @@ function createPhase1ProductionLogic(deps) {
       const hasFabProductionSessions = rows.some(
         (r) => String(r.activity_code || '').trim().toUpperCase() === 'FAB_PRODUCTION'
       );
+      await attachPausesToSessions(rows);
       const productionPhases = WINDING_PHASES.filter((p) => {
         if (p.completes || p.piece_complete) return false;
         if (p.code === 'FAB_PRODUCTION' && !hasFabProductionSessions) return false;
@@ -1232,6 +1256,9 @@ function createPhase1ProductionLogic(deps) {
 
   async function mapSession(row) {
     if (!row) return null;
+    if (!Array.isArray(row._pauses)) {
+      await attachPausesToSessions([row]);
+    }
     const elapsedMs = sessionElapsedMs(row);
     return {
       id: Number(row.id),
@@ -1252,6 +1279,7 @@ function createPhase1ProductionLogic(deps) {
       stopped_at: row.stopped_at || null,
       resumed_at: row.resumed_at || null,
       finished_at: row.finished_at || null,
+      paused_ms: Number(row.paused_ms) || 0,
       elapsed_ms: elapsedMs,
       elapsed_display: formatElapsedDisplay(elapsedMs),
       running_time_display: formatElapsedDisplay(elapsedMs),
@@ -2036,14 +2064,16 @@ function createPhase1ProductionLogic(deps) {
       `UPDATE machine_sessions SET status = 'finished', finished_at = $1::timestamptz, updated_at = $2::timestamptz WHERE id = $3`,
       [endTs, ts, session.id]
     );
+    await closeOpenDowntimeIntervalsForSession(session.id, endTs, pool);
+    await closeOpenPausesForSession(session.id, endTs, pool);
     // Close simplified FAB worker intervals for this piece (never DELETE — left_at only).
     // Optional table: a missing fab_tank_workers must never block a legacy Piece Complete.
     await fabCompat.optionalQuery(
       pool,
       `UPDATE fab_tank_workers
-       SET left_at = $1::timestamptz, status = 'left', updated_at = NOW()
+       SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
        WHERE tank_id = $2 AND piece_number = $3 AND machine_id = $4 AND left_at IS NULL`,
-      [ts, session.tank_id, pieceNum, machine.id]
+      [endTs, session.tank_id, pieceNum, machine.id]
     );
     await fabCompat.optionalQuery(
       pool,
@@ -2055,7 +2085,7 @@ function createPhase1ProductionLogic(deps) {
            WHERE w.machine_id = $3 AND w.employee_id = employee_team_memberships.employee_id
              AND w.left_at IS NULL AND w.session_id IS NOT NULL
          )`,
-      [ts, session.team_id, machine.id]
+      [endTs, session.team_id, machine.id]
     );
     await pool.query(
       `UPDATE tank_pieces
@@ -2457,6 +2487,54 @@ function createPhase1ProductionLogic(deps) {
     }
   }
 
+  async function closeSimplifiedWorkersForTankOnMachine(tankId, machineId, teamId, closeTs, reason = 'tank_complete') {
+    const tid = Number(tankId);
+    const mid = Number(machineId);
+    if (!Number.isInteger(tid) || tid <= 0 || !Number.isInteger(mid) || mid <= 0) return;
+    const closedRes = await fabCompat.optionalQuery(
+      pool,
+      `UPDATE fab_tank_workers
+       SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
+       WHERE tank_id = $2 AND machine_id = $3 AND left_at IS NULL
+       RETURNING employee_id`,
+      [closeTs, tid, mid]
+    );
+    const affectedIds = closedRes.ok
+      ? [...new Set(closedRes.rows.map((r) => Number(r.employee_id)).filter((n) => n > 0))]
+      : [];
+    if (teamId != null && Number.isInteger(Number(teamId)) && Number(teamId) > 0) {
+      await fabCompat.optionalQuery(
+        pool,
+        `UPDATE employee_team_memberships
+         SET left_at = $1::timestamptz, reason = COALESCE(reason, $4)
+         WHERE team_id = $2 AND left_at IS NULL AND source = 'fab_kiosk'
+           AND NOT EXISTS (
+             SELECT 1 FROM fab_tank_workers w
+             WHERE w.machine_id = $3 AND w.employee_id = employee_team_memberships.employee_id
+               AND w.left_at IS NULL AND w.session_id IS NOT NULL
+           )`,
+        [closeTs, Number(teamId), mid, reason]
+      );
+    } else if (affectedIds.length) {
+      await fabCompat.optionalQuery(
+        pool,
+        `UPDATE employee_team_memberships etm
+         SET left_at = $1::timestamptz, reason = COALESCE(etm.reason, $4)
+         FROM teams t
+         WHERE t.id = etm.team_id
+           AND UPPER(COALESCE(t.barcode, '')) LIKE 'FAB-INTERNAL-%'
+           AND etm.left_at IS NULL AND etm.source = 'fab_kiosk'
+           AND etm.employee_id = ANY($2::bigint[])
+           AND NOT EXISTS (
+             SELECT 1 FROM fab_tank_workers w
+             WHERE w.machine_id = $3 AND w.employee_id = etm.employee_id
+               AND w.left_at IS NULL AND w.session_id IS NOT NULL
+           )`,
+        [closeTs, affectedIds, mid, reason]
+      );
+    }
+  }
+
   /**
    * FAB Tank Complete: release tank from winding.
    * First complete → ready_for_assembly.
@@ -2464,6 +2542,9 @@ function createPhase1ProductionLogic(deps) {
    * Does not archive or set final completed_at — that is Manager Complete Tank only.
    */
   async function finishFabComplete(machine, session, opts, ts) {
+    if (session && session.tank_id != null && machine && machine.id != null) {
+      await closeSimplifiedWorkersForTankOnMachine(session.tank_id, machine.id, session.team_id, ts, 'tank_complete');
+    }
     const tankRes = await pool.query(
       `SELECT id, status, requires_test, fab_completed_at, assembly_completed_at, assembly_restored_at
        FROM tanks WHERE id = $1`,
@@ -2692,6 +2773,9 @@ function createPhase1ProductionLogic(deps) {
       `UPDATE machine_sessions SET status = 'finished', finished_at = $1::timestamptz, updated_at = $2::timestamptz WHERE id = $3`,
       [endTs, ts, session.id]
     );
+    await closeOpenDowntimeIntervalsForSession(session.id, endTs, pool);
+    await closeOpenPausesForSession(session.id, endTs, pool);
+    await closeSimplifiedWorkersForTankOnMachine(session.tank_id, machine.id, session.team_id, endTs, 'tank_complete');
     await pool.query(
       `UPDATE tank_pieces
        SET updated_at = $1::timestamptz
@@ -2980,6 +3064,7 @@ function createPhase1ProductionLogic(deps) {
        ORDER BY ms.finished_at DESC NULLS LAST LIMIT $${idx}`,
       params
     );
+    await attachPausesToSessions(rows);
     return rows.map((row) => ({
       id: Number(row.id),
       date: row.finished_at ? localDateString(new Date(row.finished_at)) : null,
@@ -3020,6 +3105,7 @@ function createPhase1ProductionLogic(deps) {
        ORDER BY ae.reported_at DESC`,
       [normalized]
     );
+    await attachPausesToSessions(sessionRows);
     const sessions = sessionRows.map((row) => {
       const phaseCode = String(row.activity_code || '').trim().toUpperCase();
       return {
@@ -3422,9 +3508,70 @@ function createPhase1ProductionLogic(deps) {
     };
   }
 
+  async function resolveMembersForSessionRow(sessionRow) {
+    if (!sessionRow) return [];
+    let enriched = sessionRow;
+    if (enriched.team_barcode === undefined && enriched.team_id != null) {
+      try {
+        const tr = await pool.query(`SELECT barcode FROM teams WHERE id = $1 LIMIT 1`, [Number(enriched.team_id)]);
+        if (tr.rows[0]) enriched = { ...enriched, team_barcode: tr.rows[0].barcode };
+      } catch (_e) {
+        /* ignore */
+      }
+    }
+    if (sessionWorkflowKind(enriched) === 'simplified' && (await fabCompat.fabWorkersTableExists(pool))) {
+      const pieceNum = Number(enriched.piece_number) || 1;
+      const closeIso = nowIso();
+      const endIso =
+        enriched.finished_at ||
+        (enriched.status === 'stopped' && enriched.stopped_at ? enriched.stopped_at : null) ||
+        closeIso;
+      const fwRes = await fabCompat.optionalQuery(
+        pool,
+        `SELECT DISTINCT ON (w.employee_id)
+                w.employee_id, e.code AS employee_code, e.name AS employee_name,
+                COALESCE(w.hourly_rate, stm.hourly_rate, e.hourly_rate, 0) AS hourly_rate
+         FROM fab_tank_workers w
+         JOIN employees e ON e.id = w.employee_id
+         LEFT JOIN session_team_members stm
+           ON stm.session_id = $5 AND stm.employee_id = w.employee_id
+         WHERE w.tank_id = $1
+           AND w.machine_id = $2
+           AND w.piece_number = $3
+           AND NOT (w.session_id IS NULL AND w.assigned_by = $4)
+           AND w.assigned_at < $7::timestamptz
+           AND COALESCE(w.left_at, NOW()) > $6::timestamptz
+         ORDER BY w.employee_id ASC,
+                  (CASE WHEN w.session_id = $5 THEN 0 ELSE 1 END) ASC,
+                  w.assigned_at DESC`,
+        [
+          Number(enriched.tank_id),
+          Number(enriched.machine_id),
+          pieceNum,
+          fabCompat.CARRY_OVER_SOURCE,
+          Number(enriched.id),
+          enriched.started_at,
+          endIso,
+        ]
+      );
+      if (fwRes.ok && fwRes.rows.length) {
+        return fwRes.rows.map((r) => ({
+          employee_id: Number(r.employee_id),
+          employee_code: r.employee_code || null,
+          employee_name: r.employee_name || 'Unknown',
+          hourly_rate: roundMoney(r.hourly_rate || 0),
+        }));
+      }
+    }
+    return fetchSessionMemberSnapshots(Number(sessionRow.id));
+  }
+
   async function computeSessionLaborForRow(sessionRow) {
     if (!sessionRow) return null;
-    const members = await fetchSessionMemberSnapshots(Number(sessionRow.id));
+    if (!Array.isArray(sessionRow._pauses)) {
+      await attachPausesToSessions([sessionRow]);
+    }
+    const members = await resolveMembersForSessionRow(sessionRow);
     const memberHoursById = new Map();
     for (const m of members) {
       const laborMs = await getMembershipApi().employeeSessionLaborMs(
@@ -3474,9 +3621,39 @@ function createPhase1ProductionLogic(deps) {
     }
   }
 
+  async function recordSessionPauseStart(sessionId, ts, stopReason, source = 'pause', client = pool) {
+    const sid = Number(sessionId);
+    if (!Number.isInteger(sid) || sid <= 0) return;
+    await fabCompat.optionalQuery(
+      client,
+      `INSERT INTO machine_session_pauses
+         (session_id, pause_reason, started_at, source, created_at)
+       VALUES ($1, $2, $3::timestamptz, $4, $3::timestamptz)`,
+      [sid, stopReason || null, ts, source]
+    );
+  }
+
+  async function closeOpenPausesForSession(sessionId, ts, client = pool) {
+    const sid = Number(sessionId);
+    if (!Number.isInteger(sid) || sid <= 0) return [];
+    const res = await fabCompat.optionalQuery(
+      client,
+      `UPDATE machine_session_pauses
+       SET ended_at = GREATEST(started_at, $2::timestamptz),
+           duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM ($2::timestamptz - started_at)) * 1000))::bigint
+       WHERE session_id = $1 AND ended_at IS NULL
+       RETURNING id`,
+      [sid, ts]
+    );
+    return res.ok ? res.rows : [];
+  }
+
   async function finalizeSessionBeforeTransition(sessionRow, ts, client = pool) {
     if (!sessionRow || sessionRow.status === 'finished') return;
     const id = Number(sessionRow.id);
+    const endTs = sessionRow.status === 'stopped' && sessionRow.stopped_at ? sessionRow.stopped_at : ts;
+    await closeOpenDowntimeIntervalsForSession(id, endTs, client);
+    await closeOpenPausesForSession(id, endTs, client);
     if (sessionRow.status === 'stopped' && sessionRow.stopped_at) {
       await client.query(
         `UPDATE machine_sessions SET status = 'finished', finished_at = stopped_at, updated_at = $1::timestamptz WHERE id = $2`,
@@ -3492,33 +3669,51 @@ function createPhase1ProductionLogic(deps) {
 
   async function stopSessionForWait(sessionRow, ts, stopReason, client = pool, notes = undefined) {
     if (!sessionRow) return;
+    const sid = Number(sessionRow.id);
     if (sessionRow.status === 'running') {
       if (notes !== undefined) {
         await client.query(
           `UPDATE machine_sessions
            SET status = 'stopped', stopped_at = $1::timestamptz, stop_reason = $2, notes = $3, updated_at = $1::timestamptz
            WHERE id = $4`,
-          [ts, stopReason || null, notes, Number(sessionRow.id)]
+          [ts, stopReason || null, notes, sid]
         );
       } else {
         await client.query(
           `UPDATE machine_sessions SET status = 'stopped', stopped_at = $1::timestamptz, stop_reason = $2, updated_at = $1::timestamptz WHERE id = $3`,
-          [ts, stopReason || null, Number(sessionRow.id)]
+          [ts, stopReason || null, sid]
         );
       }
+      await recordSessionPauseStart(sid, ts, stopReason, 'stop_for_wait', client);
       return;
     }
     if (sessionRow.status === 'stopped') {
-      // Already paused (e.g. Break → Lunch): update reason only; keep original stopped_at so elapsed stays correct.
+      // Already paused (e.g. Break -> Lunch / Downtime): keep original stopped_at on session,
+      // split pause interval cleanly at ts so each pause reason has accurate timestamps.
+      const closed = await closeOpenPausesForSession(sid, ts, client);
+      if (!closed.length && sessionRow.stopped_at) {
+        const prevStartMs = new Date(sessionRow.stopped_at).getTime();
+        const curMs = new Date(ts).getTime();
+        if (!Number.isNaN(prevStartMs) && !Number.isNaN(curMs) && curMs > prevStartMs) {
+          await fabCompat.optionalQuery(
+            client,
+            `INSERT INTO machine_session_pauses
+               (session_id, pause_reason, started_at, ended_at, duration_ms, source, created_at)
+             VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5, 'stop_transition_backfill', $4::timestamptz)`,
+            [sid, sessionRow.stop_reason || null, sessionRow.stopped_at, ts, Math.max(0, curMs - prevStartMs)]
+          );
+        }
+      }
+      await recordSessionPauseStart(sid, ts, stopReason, 'stop_transition', client);
       if (notes !== undefined) {
         await client.query(
           `UPDATE machine_sessions SET stop_reason = $1, notes = $2, updated_at = $3::timestamptz WHERE id = $4`,
-          [stopReason || null, notes, ts, Number(sessionRow.id)]
+          [stopReason || null, notes, ts, sid]
         );
       } else {
         await client.query(
           `UPDATE machine_sessions SET stop_reason = $1, updated_at = $2::timestamptz WHERE id = $3`,
-          [stopReason || null, ts, Number(sessionRow.id)]
+          [stopReason || null, ts, sid]
         );
       }
     }
@@ -3577,20 +3772,34 @@ function createPhase1ProductionLogic(deps) {
   }
 
   async function resumeSingleOpenSession(row, ts, client = pool) {
-    const priorMs = sessionElapsedMs(row);
-    const newStartedAt = new Date(Date.now() - priorMs).toISOString();
-    await closeOpenDowntimeIntervalsForSession(row.id, ts, client);
+    const sid = Number(row.id);
+    await closeOpenDowntimeIntervalsForSession(sid, ts, client);
+    const closedPauses = await closeOpenPausesForSession(sid, ts, client);
+    // If the session was stopped prior to machine_session_pauses tracking, record the closed
+    // pause interval [stopped_at, ts] without rewriting machine_sessions.started_at.
+    if (!closedPauses.length && row.status === 'stopped' && row.stopped_at) {
+      const stopMs = new Date(row.stopped_at).getTime();
+      const resMs = new Date(ts).getTime();
+      if (!Number.isNaN(stopMs) && !Number.isNaN(resMs) && resMs > stopMs) {
+        await fabCompat.optionalQuery(
+          client,
+          `INSERT INTO machine_session_pauses
+             (session_id, pause_reason, started_at, ended_at, duration_ms, source, created_at)
+           VALUES ($1, $2, $3::timestamptz, $4::timestamptz, $5, 'resume_backfill', $4::timestamptz)`,
+          [sid, row.stop_reason || null, row.stopped_at, ts, Math.max(0, resMs - stopMs)]
+        );
+      }
+    }
     await client.query(
       `UPDATE machine_sessions
        SET status = 'running',
-           started_at = $1::timestamptz,
            stopped_at = NULL,
-           resumed_at = $2::timestamptz,
+           resumed_at = $1::timestamptz,
            stop_reason = NULL,
            notes = NULL,
-           updated_at = $2::timestamptz
-       WHERE id = $3`,
-      [newStartedAt, ts, Number(row.id)]
+           updated_at = $1::timestamptz
+       WHERE id = $2`,
+      [ts, sid]
     );
   }
 
@@ -4289,6 +4498,32 @@ function createPhase1ProductionLogic(deps) {
       const pieceRow = await getTankPieceByNumber(prevSessionRow.tank_id, pieceNum);
       pieceId = pieceRow ? pieceRow.id : null;
     }
+    let teamBarcode = prevSessionRow.team_barcode;
+    if (teamBarcode === undefined && prevSessionRow.team_id != null) {
+      const tr = await pool.query(`SELECT barcode FROM teams WHERE id = $1 LIMIT 1`, [Number(prevSessionRow.team_id)]);
+      teamBarcode = tr.rows[0] ? tr.rows[0].barcode : null;
+    }
+    const isSimplified =
+      isInternalFabTeamBarcode(teamBarcode) ||
+      sessionWorkflowKind({ ...prevSessionRow, team_barcode: teamBarcode }) === 'simplified';
+
+    let cardWorkers = [];
+    if (isSimplified && (await fabCompat.fabWorkersTableExists(pool))) {
+      const wRes = await fabCompat.optionalQuery(
+        pool,
+        `SELECT NULL::bigint AS team_member_id, w.employee_id, e.code AS employee_code, e.name AS employee_name,
+                COALESCE(e.hourly_rate, w.hourly_rate, 0) AS hourly_rate
+         FROM fab_tank_workers w
+         JOIN employees e ON e.id = w.employee_id
+         WHERE w.tank_id = $1 AND w.machine_id = $2 AND w.piece_number = $3
+           AND w.left_at IS NULL
+           AND NOT (w.session_id IS NULL AND w.assigned_by = $4)
+         ORDER BY w.assigned_at ASC, w.id ASC`,
+        [Number(prevSessionRow.tank_id), Number(prevSessionRow.machine_id), pieceNum, fabCompat.CARRY_OVER_SOURCE]
+      );
+      if (wRes.ok) cardWorkers = wRes.rows;
+    }
+
     const insertRes = await pool.query(
       `INSERT INTO machine_sessions
          (machine_id, team_id, tank_id, activity_code, activity_name, status, started_at, created_at, updated_at, piece_number, piece_id, notes)
@@ -4307,7 +4542,41 @@ function createPhase1ProductionLogic(deps) {
       ]
     );
     const newId = insertRes.rows[0] ? Number(insertRes.rows[0].id) : null;
-    if (newId) await snapshotSessionTeamMembers(newId, Number(prevSessionRow.team_id));
+    if (newId) {
+      if (isSimplified && (await fabCompat.fabWorkersTableExists(pool))) {
+        if (cardWorkers.length) {
+          await fabCompat.optionalQuery(
+            pool,
+            `UPDATE fab_tank_workers
+             SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
+             WHERE tank_id = $2 AND machine_id = $3 AND piece_number = $4 AND left_at IS NULL`,
+            [ts, Number(prevSessionRow.tank_id), Number(prevSessionRow.machine_id), pieceNum]
+          );
+          for (const w of cardWorkers) {
+            await fabCompat.optionalQuery(
+              pool,
+              `INSERT INTO fab_tank_workers
+                 (tank_id, machine_id, piece_number, employee_id, status, assigned_at, session_id, assigned_by, hourly_rate)
+               VALUES ($1, $2, $3, $4, 'assigned', $5::timestamptz, $6, 'fab_transition', $7)`,
+              [
+                Number(prevSessionRow.tank_id),
+                Number(prevSessionRow.machine_id),
+                pieceNum,
+                Number(w.employee_id),
+                ts,
+                newId,
+                roundMoney(w.hourly_rate || 0),
+              ]
+            );
+          }
+          await snapshotSessionTeamMembers(newId, Number(prevSessionRow.team_id), { workers: cardWorkers });
+        } else {
+          await snapshotSessionTeamMembers(newId, Number(prevSessionRow.team_id));
+        }
+      } else {
+        await snapshotSessionTeamMembers(newId, Number(prevSessionRow.team_id));
+      }
+    }
     return getSessionById(newId);
   }
 
@@ -4332,18 +4601,55 @@ function createPhase1ProductionLogic(deps) {
     return Math.max(0, overlapEnd - overlapStart);
   }
 
-  async function snapshotSessionTeamMembers(sessionId, teamId) {
+  async function snapshotSessionTeamMembers(sessionId, teamId, opts = {}) {
     const sid = Number(sessionId);
     const tid = Number(teamId);
     if (!Number.isInteger(sid) || sid <= 0 || !Number.isInteger(tid) || tid <= 0) return;
-    const { rows } = await pool.query(
-      `SELECT tm.id, etm.employee_id, e.code AS employee_code, e.name AS employee_name, e.hourly_rate
-       FROM employee_team_memberships etm
-       JOIN employees e ON e.id = etm.employee_id
-       LEFT JOIN team_members tm ON tm.team_id = etm.team_id AND tm.employee_id = etm.employee_id
-       WHERE etm.team_id = $1 AND etm.left_at IS NULL AND etm.employee_id IS NOT NULL`,
-      [tid]
-    );
+
+    let rows = Array.isArray(opts.workers) ? opts.workers : null;
+    if (!rows) {
+      const teamRes = await pool.query(`SELECT barcode FROM teams WHERE id = $1 LIMIT 1`, [tid]);
+      const teamBarcode = teamRes.rows[0] ? teamRes.rows[0].barcode : null;
+      if (isInternalFabTeamBarcode(teamBarcode)) {
+        if (await fabCompat.fabWorkersTableExists(pool)) {
+          const sRes = await pool.query(
+            `SELECT tank_id, machine_id, COALESCE(piece_number, 1) AS piece_number
+             FROM machine_sessions WHERE id = $1 LIMIT 1`,
+            [sid]
+          );
+          const sRow = sRes.rows[0];
+          if (sRow) {
+            const wRes = await fabCompat.optionalQuery(
+              pool,
+              `SELECT NULL::bigint AS team_member_id, w.employee_id, e.code AS employee_code, e.name AS employee_name,
+                      COALESCE(e.hourly_rate, w.hourly_rate, 0) AS hourly_rate
+               FROM fab_tank_workers w
+               JOIN employees e ON e.id = w.employee_id
+               WHERE w.tank_id = $1 AND w.machine_id = $2 AND w.piece_number = $3
+                 AND w.left_at IS NULL
+                 AND NOT (w.session_id IS NULL AND w.assigned_by = $4)`,
+              [Number(sRow.tank_id), Number(sRow.machine_id), Number(sRow.piece_number), fabCompat.CARRY_OVER_SOURCE]
+            );
+            rows = wRes.ok ? wRes.rows : [];
+          } else {
+            rows = [];
+          }
+        } else {
+          rows = [];
+        }
+      } else {
+        const res = await pool.query(
+          `SELECT tm.id AS team_member_id, etm.employee_id, e.code AS employee_code, e.name AS employee_name, e.hourly_rate
+           FROM employee_team_memberships etm
+           JOIN employees e ON e.id = etm.employee_id
+           LEFT JOIN team_members tm ON tm.team_id = etm.team_id AND tm.employee_id = etm.employee_id
+           WHERE etm.team_id = $1 AND etm.left_at IS NULL AND etm.employee_id IS NOT NULL`,
+          [tid]
+        );
+        rows = res.rows;
+      }
+    }
+
     for (const m of rows) {
       await pool.query(
         `INSERT INTO session_team_members
@@ -4353,7 +4659,7 @@ function createPhase1ProductionLogic(deps) {
         [
           sid,
           Number(m.employee_id),
-          m.id != null ? Number(m.id) : null,
+          m.team_member_id != null ? Number(m.team_member_id) : null,
           m.employee_code || null,
           m.employee_name || null,
           m.hourly_rate != null ? roundMoney(m.hourly_rate) : 0,
@@ -4437,6 +4743,7 @@ function createPhase1ProductionLogic(deps) {
        ORDER BY ms.started_at ASC, ms.id ASC`,
       [tid]
     );
+    await attachPausesToSessions(sessionRows);
     if (!sessionRows.length) {
       const phase_time_summary = await fetchTankPhaseTimeSummary(tid);
       return {
@@ -4449,6 +4756,7 @@ function createPhase1ProductionLogic(deps) {
         total_labor_hours: 0,
         total_labor_display: '0h 0m',
         total_estimated_labor_cost: 0,
+        raw_session_estimated_labor_cost: 0,
         phases: [],
         phase_time_summary,
         member_breakdown: [],
@@ -4599,7 +4907,12 @@ function createPhase1ProductionLogic(deps) {
       total_running_display: membershipLabor
         ? membershipLabor.total_running_display
         : formatDurationSummary(Math.round(totalMachineHours * 3600000)),
-      total_estimated_labor_cost: roundMoney(totalEstimatedCost),
+      total_estimated_labor_cost: roundMoney(
+        membershipLabor && membershipLabor.fab_workflow_breakdown && membershipLabor.fab_workflow_breakdown.combined
+          ? membershipLabor.fab_workflow_breakdown.combined.estimated_cost
+          : totalEstimatedCost
+      ),
+      raw_session_estimated_labor_cost: roundMoney(totalEstimatedCost),
       phases,
       phase_time_summary,
       member_breakdown: membershipLabor ? membershipLabor.member_breakdown : member_breakdown,
@@ -4644,6 +4957,7 @@ function createPhase1ProductionLogic(deps) {
       members_included: 0,
       total_team_hours: 0,
       total_estimated_labor_cost: 0,
+      raw_session_estimated_labor_cost: 0,
     });
 
     const tid = Number(tankId);
@@ -4663,8 +4977,7 @@ function createPhase1ProductionLogic(deps) {
     let sessionRows = [];
     try {
       const sessionsRes = await pool.query(
-        `SELECT ms.id, ms.started_at, ms.finished_at, ms.stopped_at, ms.status, ms.team_id, ms.activity_code,
-                t.name AS team_name
+        `SELECT ms.*, t.name AS team_name, t.barcode AS team_barcode
          FROM machine_sessions ms
          JOIN teams t ON t.id = ms.team_id
          WHERE ms.tank_id = $1
@@ -4672,37 +4985,40 @@ function createPhase1ProductionLogic(deps) {
         [tid]
       );
       sessionRows = sessionsRes.rows;
+      await attachPausesToSessions(sessionRows);
     } catch (err) {
       console.warn('[fetchTankTeamCompletion] machine_sessions query failed:', err.message);
     }
 
-    const memberHours = new Map();
+    const membershipApi = getMembershipApi();
+    const membershipLabor =
+      sessionRows.length && typeof membershipApi.computeMembershipAwareTankLabor === 'function'
+        ? await membershipApi.computeMembershipAwareTankLabor(tid)
+        : null;
+
+    const rawMemberHours = new Map();
     for (const sessionRow of sessionRows) {
       if (!isProductionPhaseCode(sessionRow.activity_code)) continue;
       const elapsedMs = sessionElapsedMs(sessionRow);
       if (elapsedMs <= 0) continue;
-      const hours = elapsedMs / 3600000;
       let members = [];
       try {
-        const memberRes = await pool.query(
-          `SELECT stm.employee_id, stm.employee_code, stm.employee_name, stm.hourly_rate,
-                  e.code AS live_code, e.name AS live_name, e.hourly_rate AS live_rate
-           FROM session_team_members stm
-           LEFT JOIN employees e ON e.id = stm.employee_id
-           WHERE stm.session_id = $1`,
-          [Number(sessionRow.id)]
-        );
-        members = memberRes.rows;
+        members = await resolveMembersForSessionRow(sessionRow);
       } catch (err) {
-        console.warn('[fetchTankTeamCompletion] session_team_members query failed:', err.message);
+        console.warn('[fetchTankTeamCompletion] member resolution failed:', err.message);
         continue;
       }
       for (const m of members) {
         const eid = Number(m.employee_id);
         if (!Number.isInteger(eid) || eid <= 0) continue;
+        let laborMs = elapsedMs;
+        if (typeof membershipApi.employeeSessionLaborMs === 'function') {
+          laborMs = await membershipApi.employeeSessionLaborMs(eid, sessionRow, Date.now());
+        }
+        const hours = laborMs / 3600000;
         const rate = roundMoney(m.hourly_rate != null ? m.hourly_rate : m.live_rate || 0);
         const estCost = roundMoney(hours * rate);
-        const prev = memberHours.get(eid) || {
+        const prev = rawMemberHours.get(eid) || {
           employee_id: eid,
           employee_code: m.employee_code || m.live_code,
           employee_name: m.employee_name || m.live_name || 'Unknown',
@@ -4711,9 +5027,37 @@ function createPhase1ProductionLogic(deps) {
         };
         prev.total_hours = roundHours2(prev.total_hours + hours);
         prev.total_estimated_cost = roundMoney(prev.total_estimated_cost + estCost);
-        memberHours.set(eid, prev);
+        rawMemberHours.set(eid, prev);
       }
     }
+
+    const rawMembers = [...rawMemberHours.values()]
+      .map((m) => ({
+        ...m,
+        total_hours: roundHours2(m.total_hours),
+        total_estimated_cost: roundMoney(m.total_estimated_cost),
+      }))
+      .sort((a, b) => String(a.employee_name || '').localeCompare(String(b.employee_name || '')));
+    const rawSessionCost = roundMoney(rawMembers.reduce((sum, m) => sum + m.total_estimated_cost, 0));
+
+    const canonMembers =
+      membershipLabor && Array.isArray(membershipLabor.member_breakdown) && membershipLabor.member_breakdown.length
+        ? membershipLabor.member_breakdown.map((m) => ({
+            employee_id: Number(m.employee_id),
+            employee_code: m.employee_code || null,
+            employee_name: m.employee_name || 'Unknown',
+            total_hours: roundHours2(m.hours),
+            total_estimated_cost: roundMoney(m.estimated_cost),
+          }))
+        : rawMembers;
+
+    const totalTeamHours = membershipLabor
+      ? roundHours2(membershipLabor.total_labor_hours)
+      : roundHours2(canonMembers.reduce((sum, m) => sum + m.total_hours, 0));
+    const totalEstimatedCost =
+      membershipLabor && membershipLabor.fab_workflow_breakdown && membershipLabor.fab_workflow_breakdown.combined
+        ? roundMoney(membershipLabor.fab_workflow_breakdown.combined.estimated_cost)
+        : roundMoney(canonMembers.reduce((sum, m) => sum + m.total_estimated_cost, 0));
 
     const teamId =
       pce && pce.team_id != null
@@ -4736,17 +5080,7 @@ function createPhase1ProductionLogic(deps) {
             ? `Part Complete recorded for ${teamName}`
             : null;
 
-    const members = [...memberHours.values()]
-      .map((m) => ({
-        ...m,
-        total_hours: roundHours2(m.total_hours),
-        total_estimated_cost: roundMoney(m.total_estimated_cost),
-      }))
-      .sort((a, b) => String(a.employee_name || '').localeCompare(String(b.employee_name || '')));
-    const totalTeamHours = roundHours2(members.reduce((sum, m) => sum + m.total_hours, 0));
-    const totalEstimatedCost = roundMoney(members.reduce((sum, m) => sum + m.total_estimated_cost, 0));
-
-    if (!pce && !sessionRows.length && !members.length) return empty();
+    if (!pce && !sessionRows.length && !canonMembers.length) return empty();
 
     return {
       recorded: !!pce,
@@ -4757,10 +5091,11 @@ function createPhase1ProductionLogic(deps) {
         pce && pce.confirmed_by_employee_id != null ? Number(pce.confirmed_by_employee_id) : null,
       confirmed_by_employee_name: confirmedName,
       confirmation_line: confirmationLine,
-      members,
-      members_included: members.length,
+      members: canonMembers,
+      members_included: canonMembers.length,
       total_team_hours: totalTeamHours,
       total_estimated_labor_cost: totalEstimatedCost,
+      raw_session_estimated_labor_cost: rawSessionCost,
     };
   }
 

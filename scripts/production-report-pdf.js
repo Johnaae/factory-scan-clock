@@ -423,6 +423,26 @@ function buildTankReportPdfBuffer(data) {
           laborHours.total_labor_display,
       }),
     },
+    {
+      label: 'FAB Labor Cost (deduplicated)',
+      value:
+        teamProduction && teamProduction.total_estimated_labor_cost != null
+          ? `$${Number(teamProduction.total_estimated_labor_cost).toFixed(2)}`
+          : '—',
+    },
+    ...(teamProduction &&
+    teamProduction.raw_session_estimated_labor_cost != null &&
+    Math.abs(
+      Number(teamProduction.raw_session_estimated_labor_cost) -
+        Number(teamProduction.total_estimated_labor_cost || 0)
+    ) > 0.005
+      ? [
+          {
+            label: 'Raw Session Labor Cost (reference)',
+            value: `$${Number(teamProduction.raw_session_estimated_labor_cost).toFixed(2)}`,
+          },
+        ]
+      : []),
     { label: 'FAB Downtime', value: data.downtime_total_display || '00:00' },
   ]);
   // —— FAB workflow: mode, reconciliation (raw vs deduplicated), Simplified by piece ——
@@ -933,12 +953,13 @@ function buildTankLaborRangePdfBuffer(report) {
     metaLine: `Date range: ${rangeLabel}  ·  Tanks: ${tanks.length}  ·  Generated: ${generatedAt}`,
   });
   const cols = [
-    { key: 'tank', label: 'Tank Number', width: 150 },
-    { key: 'running', label: 'Total Running Time', width: 120, align: 'right' },
-    { key: 'fab', label: 'FAB Hours', width: 100, align: 'right' },
-    { key: 'assembly', label: 'Assembly Hours', width: 115, align: 'right' },
-    { key: 'dome', label: 'Dome Shop Hours', width: 120, align: 'right' },
-    { key: 'labor', label: 'Total Labor Hours', width: 115, align: 'right' },
+    { key: 'tank', label: 'Tank Number', width: 140 },
+    { key: 'running', label: 'Total Running Time', width: 100, align: 'right' },
+    { key: 'fab', label: 'FAB Hours', width: 90, align: 'right' },
+    { key: 'assembly', label: 'Assembly Hours', width: 100, align: 'right' },
+    { key: 'dome', label: 'Dome Shop Hours', width: 105, align: 'right' },
+    { key: 'labor', label: 'Total Labor Hours', width: 100, align: 'right' },
+    { key: 'cost', label: 'Labor Cost', width: 85, align: 'right' },
   ];
   const rows = tanks.map((t) => ({
     tank: t.tank_number,
@@ -947,14 +968,35 @@ function buildTankLaborRangePdfBuffer(report) {
     assembly: t.assembly_labor_display || '0h 0m',
     dome: t.dome_shop_labor_display || '0h 0m',
     labor: t.department_total_display || t.total_labor_display || '0h 0m',
+    cost: t.total_labor_cost != null ? `$${Number(t.total_labor_cost).toFixed(2)}` : '$0.00',
   }));
+  if ((Number(totals.cross_tank_overlap_removed_ms) || 0) > 0) {
+    rows.push({
+      tank: 'TANK-ATTRIBUTED SUM',
+      running: totals.total_running_display || '0h 0m',
+      fab: totals.tank_attributed_fab_labor_display || '0h 0m',
+      assembly: totals.tank_attributed_assembly_labor_display || '0h 0m',
+      dome: totals.tank_attributed_dome_shop_labor_display || '0h 0m',
+      labor: totals.tank_attributed_total_labor_display || '0h 0m',
+      cost:
+        totals.tank_attributed_total_labor_cost != null
+          ? `$${Number(totals.tank_attributed_total_labor_cost).toFixed(2)}`
+          : '$0.00',
+    });
+  }
   rows.push({
-    tank: 'GRAND TOTAL',
+    tank: 'GRAND TOTAL (Unique Labor)',
     running: totals.total_running_display || '0h 0m',
     fab: totals.fab_labor_display || '0h 0m',
     assembly: totals.assembly_labor_display || '0h 0m',
     dome: totals.dome_shop_labor_display || '0h 0m',
     labor: totals.department_total_display || totals.total_labor_display || '0h 0m',
+    cost:
+      totals.unique_labor_cost != null
+        ? `$${Number(totals.unique_labor_cost).toFixed(2)}`
+        : totals.total_labor_cost != null
+          ? `$${Number(totals.total_labor_cost).toFixed(2)}`
+          : '$0.00',
   });
   y = drawTable(doc, M, y, cols, rows, {
     emptyText: 'No tanks with production activity in this date range.',
@@ -964,7 +1006,7 @@ function buildTankLaborRangePdfBuffer(report) {
   });
   y = ensureSpace(doc, M, y, 36);
   doc.font('Helvetica').fontSize(8).fillColor(COL.muted).text(
-    'FAB hours include Dome Install. Dome Shop hours are Dome Create plus Bulkhead manufacturing labor. Assembly hours include correction labor. Testing is excluded. Total Labor Hours is the sum of the department columns. Running time is separate from labor hours.',
+    'Per-tank rows reflect tank-attributed labor hours and cost. GRAND TOTAL reports unique employee labor (merging overlapping concurrent assignments across tanks) and deduplicated labor cost. Running time is separate from labor hours.',
     M.left,
     y,
     { width: w }

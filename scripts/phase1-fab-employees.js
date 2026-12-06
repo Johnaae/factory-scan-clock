@@ -6,6 +6,7 @@
 'use strict';
 
 const { createFabWorkflowCompat } = require('./fab-workflow-compat');
+const canon = require('./canonical-fab-labor');
 
 const FAB_PRODUCTION = Object.freeze({
   code: 'FAB_PRODUCTION',
@@ -1205,27 +1206,33 @@ function createFabEmployees(pool, deps = {}) {
   }
 
   async function computeOpenCardLaborMs(tankId, pieceNumber, machineId, session) {
+    if (!session || !session.started_at) return 0;
     const { rows } = await pool.query(
-      `SELECT assigned_at, left_at FROM fab_tank_workers
+      `SELECT assigned_at, left_at, session_id, assigned_by FROM fab_tank_workers
        WHERE tank_id = $1 AND piece_number = $2 AND machine_id = $3
+         AND NOT (session_id IS NULL AND assigned_by = $4)
          AND (left_at IS NULL OR left_at > assigned_at)`,
-      [tankId, pieceNumber, machineId]
+      [tankId, pieceNumber, machineId, compat.CARRY_OVER_SOURCE]
     );
     if (!rows.length) return 0;
-    // Labor only counts after START (session exists). Pre-confirm time is excluded.
-    if (!session || !session.started_at) return 0;
-    const sessionStart = new Date(session.started_at).getTime();
-    const sessionEnd =
-      session.status === 'finished' && session.finished_at
-        ? new Date(session.finished_at).getTime()
-        : session.status === 'stopped' && session.stopped_at
-          ? new Date(session.stopped_at).getTime()
-          : Date.now();
+    const nowMs = Date.now();
+    const sid = session.id != null ? Number(session.id) : null;
+    const [pausesMap, downtimesByTank] = await Promise.all([
+      sid ? canon.loadSessionPausesMap(pool, [sid]) : Promise.resolve(new Map()),
+      canon.loadDowntimesByTankMap(pool, [Number(tankId)]),
+    ]);
+    const pauses = sid ? pausesMap.get(sid) || [] : [];
+    const downtimes = canon.filterDowntimesForSession(session, downtimesByTank.get(Number(tankId)) || []);
+    const segs = canon.computeSessionActiveSegments(session, { pauses, downtimes, closeMs: nowMs });
+    if (!segs.activeIntervals.length) return 0;
+
     let total = 0;
     for (const r of rows) {
-      const a = Math.max(sessionStart, new Date(r.assigned_at).getTime());
-      const b = Math.min(sessionEnd, r.left_at ? new Date(r.left_at).getTime() : Date.now());
-      if (b > a) total += b - a;
+      const a = canon.toMs(r.assigned_at);
+      const b = r.left_at ? canon.toMs(r.left_at) : nowMs;
+      if (a == null || b == null || b <= a) continue;
+      const clipped = canon.intersectIntervalLists([{ start: a, end: b }], segs.activeIntervals);
+      total += canon.mergeIntervalsMs(clipped);
     }
     return total;
   }
@@ -1292,16 +1299,26 @@ function createFabEmployees(pool, deps = {}) {
     }
 
     const ts = new Date();
+    const endTs =
+      session && session.status === 'stopped' && session.stopped_at ? new Date(session.stopped_at) : ts;
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
       if (session) {
         await client.query(
           `UPDATE downtime_intervals
-           SET ended_at = $1::timestamptz,
+           SET ended_at = GREATEST(started_at, $1::timestamptz),
                duration_ms = GREATEST(0, EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000)
            WHERE session_id = $2 AND ended_at IS NULL`,
-          [ts, Number(session.id)]
+          [endTs, Number(session.id)]
+        );
+        await compat.optionalQuery(
+          client,
+          `UPDATE machine_session_pauses
+           SET ended_at = GREATEST(started_at, $1::timestamptz),
+               duration_ms = GREATEST(0, ROUND(EXTRACT(EPOCH FROM ($1::timestamptz - started_at)) * 1000))::bigint
+           WHERE session_id = $2 AND ended_at IS NULL`,
+          [endTs, Number(session.id)]
         );
         if (session.status === 'stopped' && session.stopped_at) {
           await client.query(
@@ -1323,7 +1340,12 @@ function createFabEmployees(pool, deps = {}) {
       }
 
       // Close labor intervals for this card only (history preserved via left_at).
-      await closeOpenWorkersForPiece(tid, piece, mid, client, ts);
+      await client.query(
+        `UPDATE fab_tank_workers
+         SET left_at = GREATEST(assigned_at, $3::timestamptz), status = 'left', updated_at = NOW()
+         WHERE tank_id = $1 AND piece_number = $2 AND machine_id = $4 AND left_at IS NULL`,
+        [tid, piece, endTs, mid]
+      );
 
       // Close internal-team memberships for workers on this card who have no other active
       // Simplified session running on this machine (keeps rollback & membership history clean).

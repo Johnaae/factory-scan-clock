@@ -2,31 +2,24 @@
 
 /**
  * Date-range tank labor / running-time report.
- * Reuses FAB membership-labor semantics + Assembly stage labor / duration
+ * Uses the Canonical FAB Labor Engine (`scripts/canonical-fab-labor.js`) + Assembly stage labor / duration
  * + Dome/Bulkhead manufacturing sessions (linked via install/assignment history),
  * clipped to a local-timezone [start, end] window.
  *
- * Lifetime Tank Report totals and date-range totals are separate:
- * date-range always clips production session timestamps to the selected window.
+ * Distinct accounting levels:
+ *  - Per-tank rows report Tank-Attributed Labor (no invented per-tank allocation split when an
+ *    employee is concurrently assigned to multiple tanks).
+ *  - Report GRAND TOTAL and `employees[]` report Cross-Tank Unique Employee Labor (each employee's
+ *    overlapping labor intervals merged across all tanks/departments) and historical-rate Labor Cost.
+ *  - Tank-Attributed Sums and Cross-Tank Overlap Removed are exposed explicitly alongside Unique Labor.
+ *  - Running Time is kept strictly separate from Labor Time and Tank Lifecycle Duration.
  */
 
 const { isTankTotalRunningPhaseCode } = require('./phase1-production-logic');
+const canon = require('./canonical-fab-labor');
 
 function createTankLaborRangeReport(pool, helpers = {}) {
   const nowIso = helpers.nowIso || (() => new Date().toISOString());
-  const sessionElapsedMs =
-    helpers.sessionElapsedMs ||
-    ((row, nowMs = Date.now()) => {
-      const start = toMs(row.started_at);
-      if (start == null) return 0;
-      let end;
-      if (row.finished_at) end = toMs(row.finished_at);
-      else if (row.status === 'stopped' && row.stopped_at) end = toMs(row.stopped_at);
-      else if (row.status === 'running') end = nowMs;
-      else end = toMs(row.stopped_at) || toMs(row.finished_at) || nowMs;
-      if (end == null || end <= start) return 0;
-      return end - start;
-    });
   const isProductionPhaseCode =
     helpers.isProductionPhaseCode ||
     ((code) => String(code || '').trim().toUpperCase() !== 'PART_COMPLETE');
@@ -43,11 +36,7 @@ function createTankLaborRangeReport(pool, helpers = {}) {
   const laborHourCorrection =
     helpers.laborHourCorrection || createLaborHourCorrection(pool, { nowIso });
 
-  function toMs(iso) {
-    if (!iso) return null;
-    const t = new Date(iso).getTime();
-    return Number.isNaN(t) ? null : t;
-  }
+  const toMs = canon.toMs;
 
   function overlapMs(aStart, aEnd, bStart, bEnd) {
     const start = Math.max(aStart, bStart);
@@ -55,56 +44,77 @@ function createTankLaborRangeReport(pool, helpers = {}) {
     return Math.max(0, end - start);
   }
 
-  function mergeIntervalsMs(intervals) {
-    const sorted = (intervals || [])
-      .filter((iv) => iv && Number.isFinite(iv.start) && Number.isFinite(iv.end) && iv.end > iv.start)
-      .map((iv) => ({ start: iv.start, end: iv.end }))
-      .sort((a, b) => a.start - b.start || a.end - b.end);
-    if (!sorted.length) return 0;
-    let total = 0;
-    let curStart = sorted[0].start;
-    let curEnd = sorted[0].end;
-    for (let i = 1; i < sorted.length; i += 1) {
-      const iv = sorted[i];
-      if (iv.start <= curEnd) {
-        curEnd = Math.max(curEnd, iv.end);
-      } else {
-        total += curEnd - curStart;
-        curStart = iv.start;
-        curEnd = iv.end;
-      }
-    }
-    total += curEnd - curStart;
-    return total;
-  }
-
   function formatXhYmFromMs(ms) {
     const totalMin = Math.round(Math.max(0, Number(ms) || 0) / 60000);
     return `${Math.floor(totalMin / 60)}h ${totalMin % 60}m`;
-  }
-
-  function formatMinutes(totalMin) {
-    const mins = Math.max(0, Math.round(Number(totalMin) || 0));
-    return `${Math.floor(mins / 60)}h ${mins % 60}m`;
-  }
-
-  function roundedMinutes(ms) {
-    return Math.round(Math.max(0, Number(ms) || 0) / 60000);
   }
 
   function roundHours2(n) {
     return Math.round((Number(n) || 0) * 100) / 100;
   }
 
-  function sessionEndIso(row) {
-    if (row.finished_at) return row.finished_at;
-    if (row.status === 'stopped' && row.stopped_at) return row.stopped_at;
-    if (row.status === 'running') return nowIso();
-    return row.stopped_at || row.finished_at || nowIso();
+  function roundMoney(n) {
+    return Math.round((Number(n) || 0) * 100) / 100;
+  }
+
+  function ensureEmpBucket(map, empId, meta = {}) {
+    const key = Number.isInteger(Number(empId)) && Number(empId) > 0 ? Number(empId) : String(empId);
+    if (!map.has(key)) {
+      map.set(key, {
+        employee_id: Number.isInteger(Number(empId)) && Number(empId) > 0 ? Number(empId) : null,
+        employee_code: meta.employee_code || null,
+        employee_name: meta.employee_name || 'Unknown',
+        fallbackRate: meta.fallbackRate != null ? Number(meta.fallbackRate) : 0,
+        intervals: [],
+        correctedItems: [],
+      });
+    } else {
+      const b = map.get(key);
+      if (!b.employee_code && meta.employee_code) b.employee_code = meta.employee_code;
+      if ((!b.employee_name || b.employee_name === 'Unknown') && meta.employee_name) {
+        b.employee_name = meta.employee_name;
+      }
+      if (!b.fallbackRate && meta.fallbackRate) b.fallbackRate = Number(meta.fallbackRate);
+    }
+    return map.get(key);
+  }
+
+  function summarizeEmployeeBucketMap(byEmployee) {
+    let totalMs = 0;
+    let totalCost = 0;
+    for (const b of byEmployee.values()) {
+      const s = canon.summarizeRateAndCost(b.intervals, b.correctedItems, b.fallbackRate);
+      totalMs += s.totalMs;
+      totalCost += s.estimated_cost;
+    }
+    return {
+      laborMs: totalMs,
+      laborCost: roundMoney(totalCost),
+    };
+  }
+
+  function mergeEmpBucketInto(targetMap, sourceMap, tankLabel) {
+    for (const [key, src] of sourceMap.entries()) {
+      const dst = ensureEmpBucket(targetMap, key, src);
+      for (const iv of src.intervals || []) {
+        dst.intervals.push({
+          start: iv.start,
+          end: iv.end,
+          hourly_rate: iv.hourly_rate != null ? Number(iv.hourly_rate) : src.fallbackRate,
+        });
+      }
+      for (const ci of src.correctedItems || []) {
+        dst.correctedItems.push(ci);
+      }
+      if (tankLabel) {
+        if (!dst.tanks) dst.tanks = new Set();
+        dst.tanks.add(tankLabel);
+      }
+    }
   }
 
   /**
-   * Inclusive local calendar range → UTC ISO bounds (same as startEndOfLocalDay).
+   * Inclusive local calendar range -> UTC ISO bounds (same as startEndOfLocalDay).
    */
   function rangeBounds(startDate, endDate) {
     const startDay = parseLocalDate(String(startDate || '').trim());
@@ -113,7 +123,6 @@ function createTankLaborRangeReport(pool, helpers = {}) {
     if (endDay.getTime() < startDay.getTime()) return null;
     const start = new Date(startDay.getFullYear(), startDay.getMonth(), startDay.getDate(), 0, 0, 0, 0);
     const end = new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate(), 23, 59, 59, 999);
-    // Guard against extremely large ranges (performance).
     const maxDays = 366;
     if ((end.getTime() - start.getTime()) / 86400000 > maxDays) {
       return { error: 'range_too_large', message: 'Date range cannot exceed 366 days.' };
@@ -178,13 +187,14 @@ function createTankLaborRangeReport(pool, helpers = {}) {
   }
 
   /**
-   * FAB running (production phases that count toward tank total) + labor (membership),
-   * both clipped to [rangeStart, rangeEnd].
+   * Canonical FAB running (deduplicated across Phase-Based & Simplified on the same piece)
+   * + FAB labor (Phase-Based membership intervals; Simplified card-scoped fab_tank_workers),
+   * both clipped to [rangeStart, rangeEnd] with pauses/downtimes excluded and historical rates preserved.
    */
   async function computeFabRangeForTank(tankId, bounds, closeMs) {
     const tid = Number(tankId);
     const { rows: sessions } = await pool.query(
-      `SELECT ms.*, t.name AS team_name
+      `SELECT ms.*, t.name AS team_name, t.barcode AS team_barcode
        FROM machine_sessions ms
        JOIN teams t ON t.id = ms.team_id
        WHERE ms.tank_id = $1
@@ -194,126 +204,104 @@ function createTankLaborRangeReport(pool, helpers = {}) {
       [tid, bounds.startIso, bounds.endIso]
     );
 
-    let runningMs = 0;
+    if (!sessions.length) {
+      return { runningMs: 0, laborMs: 0, laborCost: 0, byEmployee: new Map() };
+    }
+
+    const ctx = await canon.preloadSessionLaborContext(pool, sessions);
+    const runningIntervalsByPiece = new Map();
     const byEmployee = new Map();
+    const pendingCorrectionItems = [];
 
     for (const row of sessions) {
       const code = String(row.activity_code || '').trim().toUpperCase();
       if (!isProductionPhaseCode(code)) continue;
+      const sid = Number(row.id);
+      const pauses = ctx.pausesMap.get(sid) || [];
+      const downtimes = canon.filterDowntimesForSession(row, ctx.downtimesByTank.get(tid) || []);
+      const segs = canon.computeSessionActiveSegments(row, {
+        pauses,
+        downtimes,
+        closeMs,
+        clipStartMs: bounds.startMs,
+        clipEndMs: bounds.endMs,
+      });
 
-      const startMs = toMs(row.started_at);
-      const endMs = Math.min(toMs(sessionEndIso(row)) || closeMs, closeMs);
-      if (startMs == null || endMs == null || endMs <= startMs) continue;
-
-      // Clip session window to report range.
-      const winStart = Math.max(startMs, bounds.startMs);
-      const winEnd = Math.min(endMs, bounds.endMs);
-      if (winEnd <= winStart) continue;
-
-      // Running time: only phases that count toward Tank Total Running Time.
-      if (isTankTotalRunningPhaseCode(code)) {
-        let productiveMs = overlapMs(startMs, endMs, bounds.startMs, bounds.endMs);
-        // Scale downtime only inside the clipped window.
-        try {
-          const { rows: dts } = await pool.query(
-            `SELECT started_at, ended_at
-             FROM downtime_intervals
-             WHERE tank_id = $1
-               AND started_at < $3::timestamptz
-               AND COALESCE(ended_at, NOW()) > $2::timestamptz
-               AND (piece_number IS NULL OR piece_number = $4)`,
-            [tid, new Date(winStart).toISOString(), new Date(winEnd).toISOString(), Number(row.piece_number) || 1]
-          );
-          for (const d of dts) {
-            const ds = toMs(d.started_at);
-            const de = toMs(d.ended_at || nowIso());
-            if (ds == null || de == null) continue;
-            productiveMs -= overlapMs(winStart, winEnd, ds, de);
-          }
-        } catch (_err) {
-          /* downtime table may lag */
+      if (isTankTotalRunningPhaseCode(code) && segs.activeIntervals.length) {
+        const pieceNum = Number(row.piece_number) || 1;
+        if (!runningIntervalsByPiece.has(pieceNum)) runningIntervalsByPiece.set(pieceNum, []);
+        for (const iv of segs.activeIntervals) {
+          runningIntervalsByPiece.get(pieceNum).push(iv);
         }
-        runningMs += Math.max(0, productiveMs);
       }
 
-      // Labor: membership ∩ session ∩ range (union later per employee).
-      const { rows: memberships } = await pool.query(
-        `SELECT m.employee_id, m.joined_at, m.left_at, e.code AS employee_code, e.name AS employee_name
-         FROM employee_team_memberships m
-         JOIN employees e ON e.id = m.employee_id
-         WHERE m.team_id = $1
-           AND m.joined_at < $3::timestamptz
-           AND COALESCE(m.left_at, NOW()) > $2::timestamptz`,
-        [Number(row.team_id), new Date(winStart).toISOString(), new Date(winEnd).toISOString()]
-      );
-
-      for (const mem of memberships) {
-        const msJoin = toMs(mem.joined_at);
-        const msLeave = toMs(mem.left_at || nowIso());
-        if (msJoin == null || msLeave == null) continue;
-        const laborStart = Math.max(winStart, msJoin);
-        const laborEnd = Math.min(winEnd, msLeave, closeMs);
-        if (laborEnd <= laborStart) continue;
-        const key = Number(mem.employee_id);
-        if (!byEmployee.has(key)) {
-          byEmployee.set(key, {
-            employee_id: key,
-            employee_code: mem.employee_code,
-            employee_name: mem.employee_name,
-            intervals: [],
-            correctedFlatMs: 0,
-            corrKeys: [],
-          });
-        }
-        const entry = byEmployee.get(key);
-        entry.corrKeys.push({
-          source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
-          source_id: Number(row.id),
-          employee_id: key,
-          fullStart: Math.max(startMs, msJoin),
-          fullEnd: Math.min(endMs, msLeave, closeMs),
-          clippedStart: laborStart,
-          clippedEnd: laborEnd,
+      const workerIvs = canon.computeWorkerSessionIntervals(row, segs, ctx, { closeMs });
+      for (const w of workerIvs) {
+        const fullMs = w.fullMs != null ? w.fullMs : canon.mergeIntervalsMs(w.fullIntervals);
+        const clippedMs = w.clippedMs != null ? w.clippedMs : canon.mergeIntervalsMs(w.clippedIntervals);
+        if (fullMs <= 0 || clippedMs <= 0) continue;
+        const entry = ensureEmpBucket(byEmployee, w.employee_id, {
+          employee_code: w.employee_code,
+          employee_name: w.employee_name,
+          fallbackRate: w.hourly_rate,
         });
-        entry.intervals.push({
-          start: laborStart,
-          end: laborEnd,
-          session_id: Number(row.id),
+        pendingCorrectionItems.push({
+          entry,
+          employee_id: w.employee_id,
+          session_id: sid,
+          fullMs,
+          clippedMs,
+          clippedIntervals: w.clippedIntervals,
+          hourly_rate: w.hourly_rate,
         });
       }
     }
 
+    // Deduplicate running time across workflows/sessions on the SAME piece (preserving multi-piece concurrency).
+    let runningMs = 0;
+    for (const ivs of runningIntervalsByPiece.values()) {
+      runningMs += canon.mergeIntervalsMs(ivs);
+    }
+
+    // Apply labor_hour_corrections cleanly.
+    let corrMap = new Map();
     try {
-      const keys = [];
-      for (const e of byEmployee.values()) keys.push(...(e.corrKeys || []));
-      const corrMap = await laborHourCorrection.getLatestCorrectionsMap(keys);
-      for (const e of byEmployee.values()) {
-        const kept = [];
-        let flat = 0;
-        for (const meta of e.corrKeys || []) {
-          const corr = corrMap.get(
-            correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, meta.source_id, meta.employee_id)
-          );
-          const fullMs = Math.max(0, meta.fullEnd - meta.fullStart);
-          const clippedMs = Math.max(0, meta.clippedEnd - meta.clippedStart);
-          if (corr) {
-            flat += laborHourCorrection.effectiveClippedMs(fullMs, clippedMs, corr);
-          } else {
-            kept.push({ start: meta.clippedStart, end: meta.clippedEnd });
-          }
-        }
-        e.intervals = kept;
-        e.correctedFlatMs = flat;
-      }
+      const keys = pendingCorrectionItems.map((it) => ({
+        source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
+        source_id: it.session_id,
+        employee_id: it.employee_id,
+      }));
+      if (keys.length) corrMap = await laborHourCorrection.getLatestCorrectionsMap(keys);
     } catch (_err) {
       /* optional */
     }
 
-    const laborMs = [...byEmployee.values()].reduce(
-      (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.correctedFlatMs) || 0),
-      0
-    );
-    return { runningMs, laborMs };
+    for (const it of pendingCorrectionItems) {
+      const corr = corrMap.get(
+        correctionKey(SOURCE_KINDS.FAB_SESSION_EMPLOYEE, it.session_id, it.employee_id)
+      );
+      if (corr) {
+        const adjMs = laborHourCorrection.effectiveClippedMs(it.fullMs, it.clippedMs, corr);
+        const alloc = canon.allocateCorrectedIntervals(
+          it.clippedIntervals,
+          adjMs,
+          it.hourly_rate
+        );
+        for (const iv of alloc.intervals) it.entry.intervals.push(iv);
+        if (alloc.extraFlatItem) it.entry.correctedItems.push(alloc.extraFlatItem);
+      } else {
+        for (const iv of it.clippedIntervals) {
+          it.entry.intervals.push({
+            start: iv.start,
+            end: iv.end,
+            hourly_rate: iv.hourly_rate != null ? iv.hourly_rate : it.hourly_rate,
+          });
+        }
+      }
+    }
+
+    const { laborMs, laborCost } = summarizeEmployeeBucketMap(byEmployee);
+    return { runningMs, laborMs, laborCost, byEmployee };
   }
 
   /**
@@ -337,9 +325,12 @@ function createTankLaborRangeReport(pool, helpers = {}) {
     }
 
     const { rows } = await pool.query(
-      `SELECT s.stage, s.status, s.ended_at, p.id AS participant_id, p.employee_id, p.joined_at, p.left_at
+      `SELECT s.stage, s.status, s.ended_at, p.id AS participant_id, p.employee_id, p.joined_at, p.left_at,
+              NULL::numeric AS recorded_rate,
+              e.code AS employee_code, e.name AS employee_name, e.hourly_rate AS live_rate
        FROM stage_labor_sessions s
        JOIN stage_labor_participants p ON p.session_id = s.id
+       LEFT JOIN employees e ON e.id = p.employee_id
        WHERE s.tank_id = $1
          AND p.joined_at <= $3::timestamptz
          AND COALESCE(p.left_at, s.ended_at, NOW()) >= $2::timestamptz
@@ -375,8 +366,14 @@ function createTankLaborRangeReport(pool, helpers = {}) {
       const laborStart = Math.max(joinMs, bounds.startMs);
       const laborEnd = Math.min(leaveMs, bounds.endMs, closeMs);
       if (laborEnd <= laborStart) continue;
-      const key = Number(row.employee_id);
-      if (!byEmployee.has(key)) byEmployee.set(key, { intervals: [], flat: 0 });
+      const rate = roundMoney(
+        row.recorded_rate != null ? row.recorded_rate : row.live_rate != null ? row.live_rate : 0
+      );
+      const entry = ensureEmpBucket(byEmployee, row.employee_id, {
+        employee_code: row.employee_code,
+        employee_name: row.employee_name,
+        fallbackRate: rate,
+      });
       const corr =
         row.participant_id != null
           ? corrMap.get(
@@ -384,33 +381,39 @@ function createTankLaborRangeReport(pool, helpers = {}) {
             )
           : null;
       if (corr) {
-        byEmployee.get(key).flat += laborHourCorrection.effectiveClippedMs(
+        const adjMs = laborHourCorrection.effectiveClippedMs(
           leaveMs - joinMs,
           laborEnd - laborStart,
           corr
         );
+        const alloc = canon.allocateCorrectedIntervals(
+          [{ start: laborStart, end: laborEnd, hourly_rate: rate }],
+          adjMs,
+          rate
+        );
+        for (const iv of alloc.intervals) entry.intervals.push(iv);
+        if (alloc.extraFlatItem) entry.correctedItems.push(alloc.extraFlatItem);
       } else {
-        byEmployee.get(key).intervals.push({ start: laborStart, end: laborEnd });
+        entry.intervals.push({ start: laborStart, end: laborEnd, hourly_rate: rate });
       }
     }
-    const laborMs = [...byEmployee.values()].reduce(
-      (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.flat) || 0),
-      0
-    );
-    return { runningMs, laborMs };
+    const { laborMs, laborCost } = summarizeEmployeeBucketMap(byEmployee);
+    return { runningMs, laborMs, laborCost, byEmployee };
   }
 
   /**
    * Dome + Bulkhead manufacturing (session wall-clock + participant labor),
    * linked through install/assignment history (any status), clipped to range.
-   * Unique unit ids prevent double-count when a unit was removed/replaced.
    */
   async function computeDomeShopRangeForTank(tankId, bounds, closeMs) {
     const tid = Number(tankId);
     let domeRunningMs = 0;
     let domeLaborMs = 0;
+    let domeLaborCost = 0;
     let bulkheadRunningMs = 0;
     let bulkheadLaborMs = 0;
+    let bulkheadLaborCost = 0;
+    const byEmployee = new Map();
 
     try {
       const { rows: domeIds } = await pool.query(
@@ -431,17 +434,17 @@ function createTankLaborRangeReport(pool, helpers = {}) {
         );
         for (const s of sessions) {
           const start = toMs(s.started_at);
-          const end =
-            s.status === 'active'
-              ? closeMs
-              : toMs(s.ended_at) || closeMs;
+          const end = s.status === 'active' ? closeMs : toMs(s.ended_at) || closeMs;
           if (start == null || end == null || end <= start) continue;
           domeRunningMs += overlapMs(start, end, bounds.startMs, bounds.endMs);
         }
         const { rows: parts } = await pool.query(
-          `SELECT p.id AS participant_id, p.employee_id, p.joined_at, p.left_at, s.status, s.ended_at
+          `SELECT p.id AS participant_id, p.employee_id, p.employee_code, p.employee_name,
+                  p.hourly_rate AS recorded_rate, p.joined_at, p.left_at, s.status, s.ended_at,
+                  e.hourly_rate AS live_rate
            FROM dome_labor_participants p
            JOIN dome_labor_sessions s ON s.id = p.session_id
+           LEFT JOIN employees e ON e.id = p.employee_id
            WHERE s.dome_id = ANY($1::bigint[])
              AND p.joined_at <= $3::timestamptz
              AND COALESCE(p.left_at, s.ended_at, NOW()) >= $2::timestamptz`,
@@ -469,11 +472,18 @@ function createTankLaborRangeReport(pool, helpers = {}) {
             toMs(p.left_at) ||
             (p.status === 'active' ? closeMs : toMs(p.ended_at) || closeMs);
           if (leave == null || leave <= join) continue;
-          const key = p.employee_id != null ? Number(p.employee_id) : `anon:${p.joined_at}`;
-          if (!byEmp.has(key)) byEmp.set(key, { intervals: [], flat: 0 });
           const clippedStart = Math.max(join, bounds.startMs);
           const clippedEnd = Math.min(leave, bounds.endMs, closeMs);
           if (clippedEnd <= clippedStart) continue;
+          const key = p.employee_id != null ? Number(p.employee_id) : `anon:${p.joined_at}`;
+          const rate = roundMoney(
+            p.recorded_rate != null ? p.recorded_rate : p.live_rate != null ? p.live_rate : 0
+          );
+          const entry = ensureEmpBucket(byEmp, key, {
+            employee_code: p.employee_code,
+            employee_name: p.employee_name,
+            fallbackRate: rate,
+          });
           const corr =
             p.participant_id != null && p.employee_id != null
               ? domeCorr.get(
@@ -481,19 +491,26 @@ function createTankLaborRangeReport(pool, helpers = {}) {
                 )
               : null;
           if (corr) {
-            byEmp.get(key).flat += laborHourCorrection.effectiveClippedMs(
+            const adjMs = laborHourCorrection.effectiveClippedMs(
               leave - join,
               clippedEnd - clippedStart,
               corr
             );
+            const alloc = canon.allocateCorrectedIntervals(
+              [{ start: clippedStart, end: clippedEnd, hourly_rate: rate }],
+              adjMs,
+              rate
+            );
+            for (const iv of alloc.intervals) entry.intervals.push(iv);
+            if (alloc.extraFlatItem) entry.correctedItems.push(alloc.extraFlatItem);
           } else {
-            byEmp.get(key).intervals.push({ start: clippedStart, end: clippedEnd });
+            entry.intervals.push({ start: clippedStart, end: clippedEnd, hourly_rate: rate });
           }
         }
-        domeLaborMs += [...byEmp.values()].reduce(
-          (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.flat) || 0),
-          0
-        );
+        const ds = summarizeEmployeeBucketMap(byEmp);
+        domeLaborMs = ds.laborMs;
+        domeLaborCost = ds.laborCost;
+        mergeEmpBucketInto(byEmployee, byEmp, null);
       }
     } catch (_err) {
       /* dome tables may be absent on older DBs */
@@ -518,17 +535,17 @@ function createTankLaborRangeReport(pool, helpers = {}) {
         );
         for (const s of sessions) {
           const start = toMs(s.started_at);
-          const end =
-            s.status === 'active'
-              ? closeMs
-              : toMs(s.ended_at) || closeMs;
+          const end = s.status === 'active' ? closeMs : toMs(s.ended_at) || closeMs;
           if (start == null || end == null || end <= start) continue;
           bulkheadRunningMs += overlapMs(start, end, bounds.startMs, bounds.endMs);
         }
         const { rows: parts } = await pool.query(
-          `SELECT p.id AS participant_id, p.employee_id, p.joined_at, p.left_at, s.status, s.ended_at
+          `SELECT p.id AS participant_id, p.employee_id, p.employee_code, p.employee_name,
+                  p.hourly_rate AS recorded_rate, p.joined_at, p.left_at, s.status, s.ended_at,
+                  e.hourly_rate AS live_rate
            FROM bulkhead_labor_participants p
            JOIN bulkhead_labor_sessions s ON s.id = p.session_id
+           LEFT JOIN employees e ON e.id = p.employee_id
            WHERE s.bulkhead_id = ANY($1::bigint[])
              AND p.joined_at <= $3::timestamptz
              AND COALESCE(p.left_at, s.ended_at, NOW()) >= $2::timestamptz`,
@@ -556,11 +573,18 @@ function createTankLaborRangeReport(pool, helpers = {}) {
             toMs(p.left_at) ||
             (p.status === 'active' ? closeMs : toMs(p.ended_at) || closeMs);
           if (leave == null || leave <= join) continue;
-          const key = p.employee_id != null ? Number(p.employee_id) : `anon:${p.joined_at}`;
-          if (!byEmp.has(key)) byEmp.set(key, { intervals: [], flat: 0 });
           const clippedStart = Math.max(join, bounds.startMs);
           const clippedEnd = Math.min(leave, bounds.endMs, closeMs);
           if (clippedEnd <= clippedStart) continue;
+          const key = p.employee_id != null ? Number(p.employee_id) : `anon:${p.joined_at}`;
+          const rate = roundMoney(
+            p.recorded_rate != null ? p.recorded_rate : p.live_rate != null ? p.live_rate : 0
+          );
+          const entry = ensureEmpBucket(byEmp, key, {
+            employee_code: p.employee_code,
+            employee_name: p.employee_name,
+            fallbackRate: rate,
+          });
           const corr =
             p.participant_id != null && p.employee_id != null
               ? bhCorr.get(
@@ -568,29 +592,41 @@ function createTankLaborRangeReport(pool, helpers = {}) {
                 )
               : null;
           if (corr) {
-            byEmp.get(key).flat += laborHourCorrection.effectiveClippedMs(
+            const adjMs = laborHourCorrection.effectiveClippedMs(
               leave - join,
               clippedEnd - clippedStart,
               corr
             );
+            const alloc = canon.allocateCorrectedIntervals(
+              [{ start: clippedStart, end: clippedEnd, hourly_rate: rate }],
+              adjMs,
+              rate
+            );
+            for (const iv of alloc.intervals) entry.intervals.push(iv);
+            if (alloc.extraFlatItem) entry.correctedItems.push(alloc.extraFlatItem);
           } else {
-            byEmp.get(key).intervals.push({ start: clippedStart, end: clippedEnd });
+            entry.intervals.push({ start: clippedStart, end: clippedEnd, hourly_rate: rate });
           }
         }
-        bulkheadLaborMs += [...byEmp.values()].reduce(
-          (s, e) => s + mergeIntervalsMs(e.intervals) + (Number(e.flat) || 0),
-          0
-        );
+        const bs = summarizeEmployeeBucketMap(byEmp);
+        bulkheadLaborMs = bs.laborMs;
+        bulkheadLaborCost = bs.laborCost;
+        mergeEmpBucketInto(byEmployee, byEmp, null);
       }
     } catch (_err) {
       /* bulkhead tables may be absent */
     }
 
+    const totalSum = summarizeEmployeeBucketMap(byEmployee);
     return {
       runningMs: domeRunningMs + bulkheadRunningMs,
       laborMs: domeLaborMs + bulkheadLaborMs,
+      laborCost: roundMoney(domeLaborCost + bulkheadLaborCost),
+      uniqueLaborMs: totalSum.laborMs,
+      uniqueLaborCost: totalSum.laborCost,
       domeLaborMs,
       bulkheadLaborMs,
+      byEmployee,
     };
   }
 
@@ -610,75 +646,137 @@ function createTankLaborRangeReport(pool, helpers = {}) {
     const tankRows = await findTankIdsInRange(bounds);
     const closeMs = Date.now();
     const tanks = [];
+
     let totalRunningMs = 0;
-    let totalLaborMs = 0;
-    let totalFabLaborMs = 0;
-    let totalAssemblyLaborMs = 0;
-    let totalDomeShopLaborMs = 0;
+    let attributedTotalLaborMs = 0;
+    let attributedTotalLaborCost = 0;
+    let attributedFabLaborMs = 0;
+    let attributedFabLaborCost = 0;
+    let attributedAssemblyLaborMs = 0;
+    let attributedAssemblyLaborCost = 0;
+    let attributedDomeShopLaborMs = 0;
+    let attributedDomeShopLaborCost = 0;
     let totalDomeCreateLaborMs = 0;
     let totalBulkheadLaborMs = 0;
-    let totalFabMin = 0;
-    let totalAssemblyMin = 0;
-    let totalDomeShopMin = 0;
+
+    // Cross-tank employee interval pools (merged per employee across all tanks so overlapping
+    // assignments on multiple tanks are counted ONCE in GRAND TOTAL & unique labor cost).
+    const globalFabEmp = new Map();
+    const globalAsmEmp = new Map();
+    const globalDomeEmp = new Map();
+    const globalAllEmp = new Map();
+    const attributedByEmp = new Map();
 
     for (const tankRow of tankRows) {
       const fab = await computeFabRangeForTank(tankRow.id, bounds, closeMs);
       const asm = await computeAssemblyRangeForTank(tankRow, bounds, closeMs);
       const domeShop = await computeDomeShopRangeForTank(tankRow.id, bounds, closeMs);
+
       const runningMs = fab.runningMs + asm.runningMs + domeShop.runningMs;
       const laborMs = fab.laborMs + asm.laborMs + domeShop.laborMs;
+      const laborCost = roundMoney(fab.laborCost + asm.laborCost + domeShop.laborCost);
       const domeCreateMs = Math.max(0, Number(domeShop.domeLaborMs) || 0);
       const bulkheadLaborMs = Math.max(0, Number(domeShop.bulkheadLaborMs) || 0);
-      const fabMin = roundedMinutes(fab.laborMs);
-      const assemblyMin = roundedMinutes(asm.laborMs);
-      const domeShopMin = roundedMinutes(domeShop.laborMs);
-      const departmentMin = fabMin + assemblyMin + domeShopMin;
-      // Include tanks with any overlapping activity even if clipped ms is 0
-      // (e.g. session started in range but fully downtime — still listed if found by query).
-      if (runningMs <= 0 && laborMs <= 0) {
-        // Still include: activity existed in range window (query already filtered).
-      }
+
       totalRunningMs += runningMs;
-      totalLaborMs += laborMs;
-      totalFabLaborMs += fab.laborMs;
-      totalAssemblyLaborMs += asm.laborMs;
-      totalDomeShopLaborMs += domeShop.laborMs;
+      attributedTotalLaborMs += laborMs;
+      attributedTotalLaborCost = roundMoney(attributedTotalLaborCost + laborCost);
+      attributedFabLaborMs += fab.laborMs;
+      attributedFabLaborCost = roundMoney(attributedFabLaborCost + fab.laborCost);
+      attributedAssemblyLaborMs += asm.laborMs;
+      attributedAssemblyLaborCost = roundMoney(attributedAssemblyLaborCost + asm.laborCost);
+      attributedDomeShopLaborMs += domeShop.laborMs;
+      attributedDomeShopLaborCost = roundMoney(attributedDomeShopLaborCost + domeShop.laborCost);
       totalDomeCreateLaborMs += domeCreateMs;
       totalBulkheadLaborMs += bulkheadLaborMs;
-      totalFabMin += fabMin;
-      totalAssemblyMin += assemblyMin;
-      totalDomeShopMin += domeShopMin;
+
+      mergeEmpBucketInto(globalFabEmp, fab.byEmployee, tankRow.tank_number);
+      mergeEmpBucketInto(globalAsmEmp, asm.byEmployee, tankRow.tank_number);
+      mergeEmpBucketInto(globalDomeEmp, domeShop.byEmployee, tankRow.tank_number);
+      mergeEmpBucketInto(globalAllEmp, fab.byEmployee, tankRow.tank_number);
+      mergeEmpBucketInto(globalAllEmp, asm.byEmployee, tankRow.tank_number);
+      mergeEmpBucketInto(globalAllEmp, domeShop.byEmployee, tankRow.tank_number);
+
+      // Track tank-attributed sums per employee too for diagnostics.
+      for (const map of [fab.byEmployee, asm.byEmployee, domeShop.byEmployee]) {
+        const s = map;
+        for (const [key, b] of s.entries()) {
+          const sum = canon.summarizeRateAndCost(b.intervals, b.correctedItems, b.fallbackRate);
+          const cur = attributedByEmp.get(key) || { ms: 0, cost: 0 };
+          cur.ms += sum.totalMs;
+          cur.cost = roundMoney(cur.cost + sum.estimated_cost);
+          attributedByEmp.set(key, cur);
+        }
+      }
+
       tanks.push({
         tank_id: Number(tankRow.id),
         tank_number: tankRow.tank_number,
         total_running_ms: runningMs,
         total_running_hours: roundHours2(runningMs / 3600000),
         total_running_display: formatXhYmFromMs(runningMs),
+        // Per-tank rows carry Tank-Attributed Labor (exact distribution across overlapping tanks
+        // cannot be guessed from assignment timestamps alone).
+        labor_basis: 'tank_attributed',
         total_labor_ms: laborMs,
         total_labor_hours: roundHours2(laborMs / 3600000),
         total_labor_display: formatXhYmFromMs(laborMs),
+        total_labor_cost: laborCost,
         fab_running_ms: fab.runningMs,
         fab_running_display: formatXhYmFromMs(fab.runningMs),
         fab_labor_ms: fab.laborMs,
         fab_labor_hours: roundHours2(fab.laborMs / 3600000),
         fab_labor_display: formatXhYmFromMs(fab.laborMs),
+        fab_labor_cost: fab.laborCost,
         assembly_running_ms: asm.runningMs,
         assembly_running_display: formatXhYmFromMs(asm.runningMs),
         assembly_labor_ms: asm.laborMs,
         assembly_labor_hours: roundHours2(asm.laborMs / 3600000),
         assembly_labor_display: formatXhYmFromMs(asm.laborMs),
+        assembly_labor_cost: asm.laborCost,
         dome_shop_running_ms: domeShop.runningMs,
         dome_shop_running_display: formatXhYmFromMs(domeShop.runningMs),
         dome_shop_labor_ms: domeShop.laborMs,
         dome_shop_labor_hours: roundHours2(domeShop.laborMs / 3600000),
         dome_shop_labor_display: formatXhYmFromMs(domeShop.laborMs),
+        dome_shop_labor_cost: domeShop.laborCost,
         dome_create_labor_ms: domeCreateMs,
         dome_create_labor_display: formatXhYmFromMs(domeCreateMs),
         bulkhead_labor_ms: bulkheadLaborMs,
         bulkhead_labor_display: formatXhYmFromMs(bulkheadLaborMs),
-        department_total_display: formatMinutes(departmentMin),
+        department_total_display: formatXhYmFromMs(laborMs),
       });
     }
+
+    const uniqueFab = summarizeEmployeeBucketMap(globalFabEmp);
+    const uniqueAsm = summarizeEmployeeBucketMap(globalAsmEmp);
+    const uniqueDome = summarizeEmployeeBucketMap(globalDomeEmp);
+    const uniqueAll = summarizeEmployeeBucketMap(globalAllEmp);
+
+    const employees = [];
+    for (const [key, b] of globalAllEmp.entries()) {
+      const s = canon.summarizeRateAndCost(b.intervals, b.correctedItems, b.fallbackRate);
+      const attr = attributedByEmp.get(key) || { ms: s.totalMs, cost: s.estimated_cost };
+      employees.push({
+        employee_id: b.employee_id,
+        employee_code: b.employee_code || null,
+        employee_name: b.employee_name || 'Unknown',
+        unique_labor_ms: s.totalMs,
+        unique_labor_hours: roundHours2(s.totalMs / 3600000),
+        unique_labor_display: formatXhYmFromMs(s.totalMs),
+        estimated_cost: roundMoney(s.estimated_cost),
+        effective_hourly_rate: s.hourly_rate,
+        tank_attributed_ms: attr.ms,
+        tank_attributed_display: formatXhYmFromMs(attr.ms),
+        tank_attributed_cost: roundMoney(attr.cost),
+        cross_tank_overlap_removed_ms: Math.max(0, attr.ms - s.totalMs),
+        tanks: b.tanks ? [...b.tanks].sort() : [],
+        tank_count: b.tanks ? b.tanks.size : 0,
+      });
+    }
+    employees.sort((a, b) => String(a.employee_name || '').localeCompare(String(b.employee_name || '')));
+
+    const overlapRemovedMs = Math.max(0, attributedTotalLaborMs - uniqueAll.laborMs);
 
     return {
       ok: true,
@@ -690,27 +788,68 @@ function createTankLaborRangeReport(pool, helpers = {}) {
         end_date: bounds.endDate,
         tank_count: tanks.length,
         tanks,
+        employees,
         totals: {
+          // Cross-Tank Unique Employee Labor (GRAND TOTAL — never double-counts concurrent tank assignments).
           total_running_ms: totalRunningMs,
           total_running_hours: roundHours2(totalRunningMs / 3600000),
           total_running_display: formatXhYmFromMs(totalRunningMs),
-          total_labor_ms: totalLaborMs,
-          total_labor_hours: roundHours2(totalLaborMs / 3600000),
-          total_labor_display: formatXhYmFromMs(totalLaborMs),
-          fab_labor_ms: totalFabLaborMs,
-          fab_labor_hours: roundHours2(totalFabLaborMs / 3600000),
-          fab_labor_display: formatMinutes(totalFabMin),
-          assembly_labor_ms: totalAssemblyLaborMs,
-          assembly_labor_hours: roundHours2(totalAssemblyLaborMs / 3600000),
-          assembly_labor_display: formatMinutes(totalAssemblyMin),
-          dome_shop_labor_ms: totalDomeShopLaborMs,
-          dome_shop_labor_hours: roundHours2(totalDomeShopLaborMs / 3600000),
-          dome_shop_labor_display: formatMinutes(totalDomeShopMin),
-          department_total_display: formatMinutes(totalFabMin + totalAssemblyMin + totalDomeShopMin),
+
+          total_labor_ms: uniqueAll.laborMs,
+          total_labor_hours: roundHours2(uniqueAll.laborMs / 3600000),
+          total_labor_display: formatXhYmFromMs(uniqueAll.laborMs),
+          total_labor_cost: uniqueAll.laborCost,
+
+          unique_labor_ms: uniqueAll.laborMs,
+          unique_labor_hours: roundHours2(uniqueAll.laborMs / 3600000),
+          unique_labor_display: formatXhYmFromMs(uniqueAll.laborMs),
+          unique_labor_cost: uniqueAll.laborCost,
+
+          fab_labor_ms: uniqueFab.laborMs,
+          fab_labor_hours: roundHours2(uniqueFab.laborMs / 3600000),
+          fab_labor_display: formatXhYmFromMs(uniqueFab.laborMs),
+          fab_labor_cost: uniqueFab.laborCost,
+
+          assembly_labor_ms: uniqueAsm.laborMs,
+          assembly_labor_hours: roundHours2(uniqueAsm.laborMs / 3600000),
+          assembly_labor_display: formatXhYmFromMs(uniqueAsm.laborMs),
+          assembly_labor_cost: uniqueAsm.laborCost,
+
+          dome_shop_labor_ms: uniqueDome.laborMs,
+          dome_shop_labor_hours: roundHours2(uniqueDome.laborMs / 3600000),
+          dome_shop_labor_display: formatXhYmFromMs(uniqueDome.laborMs),
+          dome_shop_labor_cost: uniqueDome.laborCost,
+
+          department_total_display: formatXhYmFromMs(uniqueAll.laborMs),
+
           dome_create_labor_ms: totalDomeCreateLaborMs,
           dome_create_labor_display: formatXhYmFromMs(totalDomeCreateLaborMs),
           bulkhead_labor_ms: totalBulkheadLaborMs,
           bulkhead_labor_display: formatXhYmFromMs(totalBulkheadLaborMs),
+
+          // Tank-Attributed Sums (exposed explicitly & kept separate from Unique Employee Labor).
+          tank_attributed_fab_labor_ms: attributedFabLaborMs,
+          tank_attributed_fab_labor_hours: roundHours2(attributedFabLaborMs / 3600000),
+          tank_attributed_fab_labor_display: formatXhYmFromMs(attributedFabLaborMs),
+          tank_attributed_fab_labor_cost: attributedFabLaborCost,
+
+          tank_attributed_assembly_labor_ms: attributedAssemblyLaborMs,
+          tank_attributed_assembly_labor_hours: roundHours2(attributedAssemblyLaborMs / 3600000),
+          tank_attributed_assembly_labor_display: formatXhYmFromMs(attributedAssemblyLaborMs),
+          tank_attributed_assembly_labor_cost: attributedAssemblyLaborCost,
+
+          tank_attributed_dome_shop_labor_ms: attributedDomeShopLaborMs,
+          tank_attributed_dome_shop_labor_hours: roundHours2(attributedDomeShopLaborMs / 3600000),
+          tank_attributed_dome_shop_labor_display: formatXhYmFromMs(attributedDomeShopLaborMs),
+          tank_attributed_dome_shop_labor_cost: attributedDomeShopLaborCost,
+
+          tank_attributed_total_labor_ms: attributedTotalLaborMs,
+          tank_attributed_total_labor_hours: roundHours2(attributedTotalLaborMs / 3600000),
+          tank_attributed_total_labor_display: formatXhYmFromMs(attributedTotalLaborMs),
+          tank_attributed_total_labor_cost: attributedTotalLaborCost,
+
+          cross_tank_overlap_removed_ms: overlapRemovedMs,
+          cross_tank_overlap_removed_display: formatXhYmFromMs(overlapRemovedMs),
         },
         generated_at: nowIso(),
       },
@@ -730,6 +869,7 @@ function createTankLaborRangeReport(pool, helpers = {}) {
       'Assembly Hours',
       'Dome Shop Hours',
       'Total Labor Hours',
+      'Labor Cost',
     ];
     const lines = [header.map(csvCell).join(',')];
     for (const r of (report && report.tanks) || []) {
@@ -741,6 +881,24 @@ function createTankLaborRangeReport(pool, helpers = {}) {
           r.assembly_labor_display || '0h 0m',
           r.dome_shop_labor_display || '0h 0m',
           r.department_total_display || r.total_labor_display || '0h 0m',
+          r.total_labor_cost != null ? `$${Number(r.total_labor_cost).toFixed(2)}` : '$0.00',
+        ]
+          .map(csvCell)
+          .join(',')
+      );
+    }
+    if ((Number(totals.cross_tank_overlap_removed_ms) || 0) > 0) {
+      lines.push(
+        [
+          'TANK-ATTRIBUTED SUM (un-deduplicated)',
+          totals.total_running_display || '0h 0m',
+          totals.tank_attributed_fab_labor_display || '0h 0m',
+          totals.tank_attributed_assembly_labor_display || '0h 0m',
+          totals.tank_attributed_dome_shop_labor_display || '0h 0m',
+          totals.tank_attributed_total_labor_display || '0h 0m',
+          totals.tank_attributed_total_labor_cost != null
+            ? `$${Number(totals.tank_attributed_total_labor_cost).toFixed(2)}`
+            : '$0.00',
         ]
           .map(csvCell)
           .join(',')
@@ -754,6 +912,11 @@ function createTankLaborRangeReport(pool, helpers = {}) {
         totals.assembly_labor_display || '0h 0m',
         totals.dome_shop_labor_display || '0h 0m',
         totals.department_total_display || totals.total_labor_display || '0h 0m',
+        totals.unique_labor_cost != null
+          ? `$${Number(totals.unique_labor_cost).toFixed(2)}`
+          : totals.total_labor_cost != null
+            ? `$${Number(totals.total_labor_cost).toFixed(2)}`
+            : '$0.00',
       ]
         .map(csvCell)
         .join(',')

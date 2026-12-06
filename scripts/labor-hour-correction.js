@@ -426,18 +426,29 @@ function createLaborHourCorrection(pool, helpers = {}) {
     return row.stopped_at || row.finished_at || closeIso;
   }
 
-  async function listFabSessionEmployeeRecords({ employeeId = null, productNumber = null, fromIso = null, toIso = null } = {}) {
-    const closeIso = nowIso();
-    const closeMs = toMs(closeIso) || Date.now();
+  async function listFabSessionEmployeeRecords({
+    employeeId = null,
+    productNumber = null,
+    pieceNumber = null,
+    sessionId = null,
+    fromIso = null,
+    toIso = null,
+  } = {}) {
+    const canon = require('./canonical-fab-labor');
+    const closeMs = Date.now();
     const params = [];
     const where = [`t.deleted_at IS NULL`, `UPPER(TRIM(COALESCE(ms.activity_code,''))) <> 'PART_COMPLETE'`];
-    if (employeeId != null) {
-      params.push(Number(employeeId));
-      where.push(`m.employee_id = $${params.length}`);
-    }
     if (productNumber) {
       params.push(String(productNumber).trim());
       where.push(`UPPER(TRIM(t.tank_number)) = UPPER(TRIM($${params.length}))`);
+    }
+    if (pieceNumber != null && Number.isFinite(Number(pieceNumber))) {
+      params.push(Number(pieceNumber));
+      where.push(`COALESCE(ms.piece_number, 1) = $${params.length}`);
+    }
+    if (sessionId != null && Number.isFinite(Number(sessionId))) {
+      params.push(Number(sessionId));
+      where.push(`ms.id = $${params.length}`);
     }
     if (fromIso) {
       params.push(fromIso);
@@ -447,61 +458,77 @@ function createLaborHourCorrection(pool, helpers = {}) {
       params.push(toIso);
       where.push(`ms.started_at <= $${params.length}::timestamptz`);
     }
-    // One row per session × employee who overlapped via team membership.
-    const { rows } = await pool.query(
-      `SELECT ms.id AS source_id, ms.started_at, ms.finished_at, ms.stopped_at, ms.status AS session_status,
-              ms.activity_code, ms.activity_name, ms.piece_number,
+    if (employeeId != null) {
+      params.push(Number(employeeId));
+      const eidParam = `$${params.length}`;
+      const fabOk = await require('./fab-workflow-compat').createFabWorkflowCompat(pool).fabWorkersTableExists(pool);
+      where.push(
+        `(${
+          fabOk
+            ? `EXISTS (SELECT 1 FROM fab_tank_workers w WHERE w.tank_id = ms.tank_id AND w.machine_id = ms.machine_id AND w.piece_number = COALESCE(ms.piece_number, 1) AND w.employee_id = ${eidParam}) OR `
+            : ''
+        }EXISTS (SELECT 1 FROM employee_team_memberships m WHERE m.team_id = ms.team_id AND m.employee_id = ${eidParam}) OR EXISTS (SELECT 1 FROM session_team_members stm WHERE stm.session_id = ms.id AND stm.employee_id = ${eidParam}))`
+      );
+    }
+
+    const { rows: sessions } = await pool.query(
+      `SELECT ms.id, ms.id AS source_id, ms.machine_id, ms.team_id, ms.tank_id,
+              ms.started_at, ms.finished_at, ms.stopped_at, ms.resumed_at, ms.status,
+              ms.status AS session_status, ms.activity_code, ms.activity_name, ms.piece_number,
               t.id AS product_id, t.tank_number AS product_number,
-              m.employee_id, e.code AS employee_code, e.name AS employee_name,
-              m.joined_at AS mem_joined_at, m.left_at AS mem_left_at
+              tm.name AS team_name, tm.barcode AS team_barcode
        FROM machine_sessions ms
        JOIN tanks t ON t.id = ms.tank_id
-       JOIN employee_team_memberships m ON m.team_id = ms.team_id
-         AND m.joined_at < COALESCE(ms.finished_at, ms.stopped_at, NOW())
-         AND COALESCE(m.left_at, NOW()) > ms.started_at
-       JOIN employees e ON e.id = m.employee_id
+       JOIN teams tm ON tm.id = ms.team_id
        WHERE ${where.join(' AND ')}
-       ORDER BY ms.started_at DESC, ms.id DESC, m.employee_id ASC
-       LIMIT 500`,
+       ORDER BY ms.started_at DESC, ms.id DESC
+       LIMIT 350`,
       params
     );
+    if (!sessions.length) return [];
+
+    const context = await canon.preloadSessionLaborContext(pool, sessions, {
+      employeeId: employeeId != null ? Number(employeeId) : null,
+    });
     const out = [];
-    const seen = new Set();
-    for (const r of rows) {
-      const eid = Number(r.employee_id);
-      const sid = Number(r.source_id);
-      const key = `${sid}:${eid}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const startMs = toMs(r.started_at);
-      const endMs = toMs(fabSessionEndIso(r, closeIso));
-      const memJoin = toMs(r.mem_joined_at);
-      const memLeave = toMs(r.mem_left_at || closeIso);
-      if (startMs == null || endMs == null || memJoin == null || memLeave == null) continue;
-      const laborStart = Math.max(startMs, memJoin);
-      const laborEnd = Math.min(endMs, memLeave, closeMs);
-      if (laborEnd <= laborStart) continue;
-      const isRunning = String(r.session_status || '').toLowerCase() === 'running';
-      out.push({
-        source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
-        source_id: sid,
-        employee_id: eid,
-        employee_code: r.employee_code,
-        employee_name: r.employee_name,
-        production_area: 'FAB',
-        product_type: 'tank',
-        product_id: Number(r.product_id),
-        product_number: r.product_number,
-        activity_code: r.activity_code || null,
-        activity_name: r.activity_name || r.activity_code || null,
-        work_date: workDateFromTs(r.started_at),
-        work_started_at: new Date(laborStart).toISOString(),
-        work_ended_at: isRunning ? null : new Date(laborEnd).toISOString(),
-        session_status: r.session_status,
-        is_running: isRunning,
-        original_duration_ms: laborEnd - laborStart,
-        piece_number: r.piece_number != null ? Number(r.piece_number) : null,
+    for (const r of sessions) {
+      const pauses = context.pausesMap.get(Number(r.id)) || [];
+      const downtimes = canon.filterDowntimesForSession(r, context.downtimesByTank.get(Number(r.tank_id)));
+      const segs = canon.computeSessionActiveSegments(r, { pauses, downtimes, closeMs });
+      if (!segs.activeIntervals.length) continue;
+
+      const empEntries = canon.computeWorkerSessionIntervals(r, segs, context, {
+        employeeId: employeeId != null ? Number(employeeId) : null,
+        closeMs,
       });
+      const isRunning = String(r.session_status || '').toLowerCase() === 'running';
+      for (const emp of empEntries) {
+        const durMs = canon.mergeIntervalsMs(emp.clippedIntervals);
+        if (durMs <= 0) continue;
+        const sortedIvs = [...emp.clippedIntervals].sort((a, b) => a.start - b.start || a.end - b.end);
+        const firstStart = sortedIvs[0].start;
+        const lastEnd = sortedIvs[sortedIvs.length - 1].end;
+        out.push({
+          source_kind: SOURCE_KINDS.FAB_SESSION_EMPLOYEE,
+          source_id: Number(r.id),
+          employee_id: Number(emp.employee_id),
+          employee_code: emp.employee_code,
+          employee_name: emp.employee_name,
+          production_area: 'FAB',
+          product_type: 'tank',
+          product_id: Number(r.product_id),
+          product_number: r.product_number,
+          activity_code: r.activity_code || null,
+          activity_name: r.activity_name || r.activity_code || null,
+          work_date: workDateFromTs(r.started_at),
+          work_started_at: new Date(firstStart).toISOString(),
+          work_ended_at: isRunning ? null : new Date(lastEnd).toISOString(),
+          session_status: r.session_status,
+          is_running: isRunning,
+          original_duration_ms: durMs,
+          piece_number: r.piece_number != null ? Number(r.piece_number) : null,
+        });
+      }
     }
     return out.slice(0, 300);
   }
@@ -553,9 +580,17 @@ function createLaborHourCorrection(pool, helpers = {}) {
     if (!productNumber) return errResult(400, 'validation', 'Enter a product number.');
     const fromIso = opts.from || opts.from_iso || null;
     const toIso = opts.to || opts.to_iso || null;
+    const pieceNumber = opts.piece_number != null ? opts.piece_number : opts.pieceNumber;
+    const sessionId = opts.session_id != null ? opts.session_id : opts.sessionId;
     let chunks = [];
     if (area === 'fab' || area === 'tank' || area === 'fab / tank') {
-      chunks = await listFabSessionEmployeeRecords({ productNumber, fromIso, toIso });
+      chunks = await listFabSessionEmployeeRecords({
+        productNumber,
+        pieceNumber,
+        sessionId,
+        fromIso,
+        toIso,
+      });
     } else if (area === 'dome' || area === 'dome shop') {
       chunks = await listDomeParticipantRecords({ productNumber, fromIso, toIso });
     } else if (area === 'bulkhead' || area === 'bulkhead shop') {

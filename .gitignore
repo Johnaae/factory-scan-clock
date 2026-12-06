@@ -18,6 +18,7 @@ logs/
 tmp-exports/
 
 scripts/test-*.js
+!scripts/test-fab-labor-accounting-regression.js
 scripts/debug-*.js
 scripts/check-*.js
 scripts/cleanup-*.js

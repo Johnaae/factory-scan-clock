@@ -134,8 +134,12 @@ function formatDbError(err) {
 
 function isRetryableDbError(err) {
   const msg = err && err.message ? err.message : String(err);
-  return /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|connection terminated|timeout expired|server closed the connection/i.test(
-    msg
+  const code = err && err.code ? String(err.code) : '';
+  return (
+    code === '40P01' ||
+    /ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|connection terminated|timeout expired|server closed the connection|deadlock detected/i.test(
+      msg
+    )
   );
 }
 

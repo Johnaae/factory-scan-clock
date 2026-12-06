@@ -15,6 +15,7 @@ const {
   buildTankLaborRangePdfBuffer,
 } = require('./scripts/production-report-pdf');
 const { createTankLaborRangeReport } = require('./scripts/tank-labor-range-report');
+const canonFabLabor = require('./scripts/canonical-fab-labor');
 const {
   tankReportBaseName,
   buildTankReportCsv,
@@ -36,7 +37,11 @@ const {
 } = require('./scripts/pg-backup');
 const { readAppVersion } = require('./scripts/app-version');
 const { createAlertEmailService } = require('./scripts/alert-email');
-const { runSchemaMigrationWithPool, ensureTankTrashSchema } = require('./scripts/schema-migrate');
+const {
+  runSchemaMigrationWithPool,
+  ensureTankTrashSchema,
+  ensureMachineSessionPausesReady,
+} = require('./scripts/schema-migrate');
 const { getSystemHealthSummary, getServerStatus, checkDatabase, checkPm2Status, getDatabaseSize, toIsoTime } = require('./scripts/system-health');
 const {
   createPhase1ProductionLogic,
@@ -115,6 +120,7 @@ async function runPostgresSchema() {
       const client = await pool.connect();
       try {
         await ensureTankTrashSchema(client);
+        await ensureMachineSessionPausesReady(client);
       } finally {
         client.release();
       }
@@ -8675,6 +8681,8 @@ app.get('/api/manager/labor-hour-corrections/by-product', async (req, res) => {
     const result = await laborHourCorrection.listRecordsByProduct({
       area: req.query.area || null,
       product_number: req.query.product_number || req.query.q || null,
+      piece_number: req.query.piece_number || null,
+      session_id: req.query.session_id || null,
       from: req.query.from || null,
       to: req.query.to || null,
     });
@@ -11659,6 +11667,11 @@ async function buildTankDailySummary(date) {
     [day.startIso, day.endIso]
   );
 
+  const openSessionIds = rows.map((r) => Number(r.open_session_id)).filter((n) => Number.isInteger(n) && n > 0);
+  const openPausesMap = openSessionIds.length
+    ? await canonFabLabor.loadSessionPausesMap(pool, openSessionIds)
+    : new Map();
+
   const tanks = [];
   for (const r of rows) {
     const tankId = Number(r.tank_id);
@@ -11711,10 +11724,12 @@ async function buildTankDailySummary(date) {
     let current_phase_time_ms = 0;
     if (r.open_session_id) {
       current_phase_time_ms = phase1.sessionElapsedMs({
+        id: Number(r.open_session_id),
         status: r.open_session_status,
         started_at: r.open_started_at,
         stopped_at: r.open_stopped_at,
         finished_at: null,
+        _pauses: openPausesMap.get(Number(r.open_session_id)) || [],
       });
     }
 

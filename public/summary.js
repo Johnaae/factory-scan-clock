@@ -194,7 +194,7 @@ function renderLaborReport(data) {
   }
   if (!tanks.length) {
     laborBody.innerHTML =
-      '<tr><td colspan="6" class="muted">No tanks with production activity in this date range.</td></tr>';
+      '<tr><td colspan="7" class="muted">No tanks with production activity in this date range.</td></tr>';
   } else {
     laborBody.innerHTML = tanks
       .map(
@@ -205,19 +205,37 @@ function renderLaborReport(data) {
         <td>${escapeHtml(r.assembly_labor_display || '0h 0m')}</td>
         <td>${escapeHtml(r.dome_shop_labor_display || '0h 0m')}</td>
         <td>${escapeHtml(r.department_total_display || r.total_labor_display || '0h 0m')}</td>
+        <td>${escapeHtml(r.total_labor_cost != null ? `$${Number(r.total_labor_cost).toFixed(2)}` : '$0.00')}</td>
       </tr>`
       )
       .join('');
   }
   if (laborFoot) {
     laborFoot.hidden = false;
-    laborFoot.innerHTML = `<tr>
-      <th scope="row">GRAND TOTAL</th>
+    const hasOverlap = (Number(totals.cross_tank_overlap_removed_ms) || 0) > 0;
+    const attrRow = hasOverlap
+      ? `<tr>
+      <th scope="row">TANK-ATTRIBUTED SUM</th>
+      <th>${escapeHtml(totals.total_running_display || '0h 0m')}</th>
+      <th>${escapeHtml(totals.tank_attributed_fab_labor_display || '0h 0m')}</th>
+      <th>${escapeHtml(totals.tank_attributed_assembly_labor_display || '0h 0m')}</th>
+      <th>${escapeHtml(totals.tank_attributed_dome_shop_labor_display || '0h 0m')}</th>
+      <th>${escapeHtml(totals.tank_attributed_total_labor_display || '0h 0m')}</th>
+      <th>$${Number(totals.tank_attributed_total_labor_cost || 0).toFixed(2)}</th>
+    </tr>`
+      : '';
+    const uniqueCost =
+      totals.unique_labor_cost != null
+        ? Number(totals.unique_labor_cost)
+        : Number(totals.total_labor_cost || 0);
+    laborFoot.innerHTML = `${attrRow}<tr>
+      <th scope="row">${hasOverlap ? 'GRAND TOTAL (Unique Labor)' : 'GRAND TOTAL'}</th>
       <th>${escapeHtml(totals.total_running_display || '0h 0m')}</th>
       <th>${escapeHtml(totals.fab_labor_display || '0h 0m')}</th>
       <th>${escapeHtml(totals.assembly_labor_display || '0h 0m')}</th>
       <th>${escapeHtml(totals.dome_shop_labor_display || '0h 0m')}</th>
       <th>${escapeHtml(totals.department_total_display || totals.total_labor_display || '0h 0m')}</th>
+      <th>$${uniqueCost.toFixed(2)}</th>
     </tr>`;
   }
 }
@@ -235,7 +253,7 @@ async function loadLaborReport() {
     );
     renderLaborReport(data);
   } catch (err) {
-    laborBody.innerHTML = `<tr><td colspan="6" class="muted">${escapeHtml(err.message || 'Load failed.')}</td></tr>`;
+    laborBody.innerHTML = `<tr><td colspan="7" class="muted">${escapeHtml(err.message || 'Load failed.')}</td></tr>`;
     if (laborFoot) laborFoot.hidden = true;
     if (laborMeta) laborMeta.textContent = '';
   }

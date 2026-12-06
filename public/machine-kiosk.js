@@ -1732,7 +1732,8 @@ function pieceElapsedDisplay(pieceNum) {
   let end = Date.now();
   if (sess.status === 'finished' && sess.finished_at) end = new Date(sess.finished_at).getTime();
   if (sess.status === 'stopped' && sess.stopped_at) end = new Date(sess.stopped_at).getTime();
-  return fmtElapsed(end - start);
+  const paused = Number(sess.paused_ms) || 0;
+  return fmtElapsed(Math.max(0, end - start - paused));
 }
 
 function closeRestorePieceModal() {
@@ -2212,8 +2213,9 @@ function tickElapsed() {
       const key = fabCardKey(card.tank_id, card.piece_number);
       const start = new Date(card.session.started_at).getTime();
       if (Number.isNaN(start)) continue;
+      const paused = Number(card.session.paused_ms) || 0;
       const runEl = document.querySelector(`[data-fab-run="${key}"]`);
-      if (runEl) runEl.textContent = fmtElapsed(Date.now() - start);
+      if (runEl) runEl.textContent = fmtElapsed(Math.max(0, Date.now() - start - paused));
     }
     return;
   }
@@ -2230,7 +2232,8 @@ function tickElapsed() {
   let end = Date.now();
   if (display.status === 'finished' && display.finished_at) end = new Date(display.finished_at).getTime();
   if (display.status === 'stopped' && display.stopped_at) end = new Date(display.stopped_at).getTime();
-  const phaseMs = end - start;
+  const paused = Number(display.paused_ms) || 0;
+  const phaseMs = Math.max(0, end - start - paused);
   els.valElapsed.textContent = fmtElapsed(phaseMs);
   if (els.valTankTotal) {
     const summaryMs = tankTotalMs();

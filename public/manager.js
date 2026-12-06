@@ -3718,17 +3718,22 @@ function renderTankLaborReport(data) {
           ? data.start_date
           : `${data.start_date} → ${data.end_date}`
         : '';
+    const overlapTxt =
+      (Number(totals.cross_tank_overlap_removed_ms) || 0) > 0
+        ? ` — Unique Labor: ${totals.unique_labor_display || totals.total_labor_display || '0h 0m'} (overlap removed: ${totals.cross_tank_overlap_removed_display || '0h 0m'})`
+        : '';
     tankLaborMeta.textContent = range
-      ? `Range: ${range} — ${tanks.length} tank${tanks.length === 1 ? '' : 's'}.`
+      ? `Range: ${range} — ${tanks.length} tank${tanks.length === 1 ? '' : 's'}${overlapTxt}.`
       : '';
   }
   if (!tanks.length) {
     tankLaborBody.innerHTML =
-      '<tr><td colspan="6" class="muted">No tanks with production activity in this date range.</td></tr>';
+      '<tr><td colspan="7" class="muted">No tanks with production activity in this date range.</td></tr>';
   } else {
     tankLaborBody.innerHTML = tanks
       .map((r) => {
         const id = Number(r.tank_id);
+        const costStr = r.total_labor_cost != null ? `$${Number(r.total_labor_cost).toFixed(2)}` : '$0.00';
         return `<tr>
         <td>
           <button type="button" class="tank-labor-toggle" data-labor-toggle="${id}" aria-expanded="false" aria-label="Expand ${escapeHtml(
@@ -3743,22 +3748,40 @@ function renderTankLaborReport(data) {
         <td class="tank-labor-time">${tankLaborTime(r.assembly_labor_display)}</td>
         <td class="tank-labor-time">${tankLaborTime(r.dome_shop_labor_display)}</td>
         <td class="tank-labor-time">${tankLaborTime(r.department_total_display || r.total_labor_display)}</td>
+        <td class="tank-labor-time">${escapeHtml(costStr)}</td>
       </tr>
       <tr class="tank-labor-detail" data-labor-detail="${id}" hidden>
-        <td colspan="6">${renderTankLaborDetailPanel(r)}</td>
+        <td colspan="7">${renderTankLaborDetailPanel(r)}</td>
       </tr>`;
       })
       .join('');
   }
   if (!tankLaborFoot) return;
   tankLaborFoot.hidden = false;
-  tankLaborFoot.innerHTML = `<tr class="tank-labor-grand">
-    <th scope="row">GRAND TOTAL</th>
+  const hasOverlap = (Number(totals.cross_tank_overlap_removed_ms) || 0) > 0;
+  const attrRow = hasOverlap
+    ? `<tr class="tank-labor-attributed-sum">
+    <th scope="row">TANK-ATTRIBUTED SUM</th>
+    <th class="tank-labor-time">${tankLaborTime(totals.total_running_display)}</th>
+    <th class="tank-labor-time">${tankLaborTime(totals.tank_attributed_fab_labor_display)}</th>
+    <th class="tank-labor-time">${tankLaborTime(totals.tank_attributed_assembly_labor_display)}</th>
+    <th class="tank-labor-time">${tankLaborTime(totals.tank_attributed_dome_shop_labor_display)}</th>
+    <th class="tank-labor-time">${tankLaborTime(totals.tank_attributed_total_labor_display)}</th>
+    <th class="tank-labor-time">$${Number(totals.tank_attributed_total_labor_cost || 0).toFixed(2)}</th>
+  </tr>`
+    : '';
+  const uniqueCost =
+    totals.unique_labor_cost != null
+      ? Number(totals.unique_labor_cost)
+      : Number(totals.total_labor_cost || 0);
+  tankLaborFoot.innerHTML = `${attrRow}<tr class="tank-labor-grand">
+    <th scope="row">${hasOverlap ? 'GRAND TOTAL (Unique Labor)' : 'GRAND TOTAL'}</th>
     <th class="tank-labor-time">${tankLaborTime(totals.total_running_display)}</th>
     <th class="tank-labor-time">${tankLaborTime(totals.fab_labor_display)}</th>
     <th class="tank-labor-time">${tankLaborTime(totals.assembly_labor_display)}</th>
     <th class="tank-labor-time">${tankLaborTime(totals.dome_shop_labor_display)}</th>
     <th class="tank-labor-time">${tankLaborTime(totals.department_total_display || totals.total_labor_display)}</th>
+    <th class="tank-labor-time">$${uniqueCost.toFixed(2)}</th>
   </tr>`;
 }
 

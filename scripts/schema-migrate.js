@@ -759,26 +759,36 @@ async function ensureTankPiecesPieceLimit(client, log = console) {
 
 /** Idempotent additive pass — always safe on existing production databases. */
 async function runAdditiveSchemaPass(client, log = console) {
-  // Some additive ALTER statements target Phase 2 tables (for example
-  // test_attempts.previous_status), so those tables must exist first.
-  await client.query(EXTENDED_TABLES_SQL);
-  await client.query(ADD_COLUMNS_SQL);
-  await ensureTankPiecesPieceLimit(client, log);
-  await client.query(`
-    CREATE INDEX IF NOT EXISTS idx_tank_pieces_tank ON tank_pieces(tank_id);
-    CREATE INDEX IF NOT EXISTS idx_production_notes_created ON production_notes(created_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_production_notes_tank ON production_notes(tank_id);
-    CREATE INDEX IF NOT EXISTS idx_machine_sessions_tank_id ON machine_sessions(tank_id);
-    CREATE INDEX IF NOT EXISTS idx_machine_sessions_piece_id ON machine_sessions(piece_id);
-    CREATE INDEX IF NOT EXISTS idx_machine_sessions_tank_piece_phase ON machine_sessions(tank_id, piece_number, activity_code);
-    CREATE INDEX IF NOT EXISTS idx_downtime_intervals_tank ON downtime_intervals(tank_id);
-    CREATE INDEX IF NOT EXISTS idx_downtime_intervals_started ON downtime_intervals(started_at DESC);
-    CREATE INDEX IF NOT EXISTS idx_tanks_deleted_at ON tanks(deleted_at) WHERE deleted_at IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS idx_tank_admin_audit_tank ON tank_admin_audit(tank_number, performed_at DESC);
-  `);
-  const phase2Indexes =
-    (phase2SchemaSql && phase2SchemaSql.PHASE2_INDEXES_SQL) ||
-    `
+  // Serialize multi-table DDL with a transaction-scoped advisory lock (safe on Neon
+  // PgBouncer transaction pooling) so concurrent Vercel serverless cold starts cannot
+  // deadlock on ShareLock/AccessExclusiveLock across EXTENDED_TABLES_SQL / indexes.
+  await client.query('BEGIN');
+  try {
+    await client.query(`SELECT set_config('lock_timeout', '8000', true)`);
+    await client.query(`SELECT set_config('statement_timeout', '20000', true)`);
+    await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_KEY]);
+    // Some additive ALTER statements target Phase 2 tables (for example
+    // test_attempts.previous_status), so those tables must exist first.
+    await client.query(EXTENDED_TABLES_SQL);
+    await client.query(ADD_COLUMNS_SQL);
+    await client.query('SAVEPOINT sp_tank_pieces_limit');
+    await ensureTankPiecesPieceLimit(client, log);
+    await client.query('RELEASE SAVEPOINT sp_tank_pieces_limit');
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_tank_pieces_tank ON tank_pieces(tank_id);
+      CREATE INDEX IF NOT EXISTS idx_production_notes_created ON production_notes(created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_production_notes_tank ON production_notes(tank_id);
+      CREATE INDEX IF NOT EXISTS idx_machine_sessions_tank_id ON machine_sessions(tank_id);
+      CREATE INDEX IF NOT EXISTS idx_machine_sessions_piece_id ON machine_sessions(piece_id);
+      CREATE INDEX IF NOT EXISTS idx_machine_sessions_tank_piece_phase ON machine_sessions(tank_id, piece_number, activity_code);
+      CREATE INDEX IF NOT EXISTS idx_downtime_intervals_tank ON downtime_intervals(tank_id);
+      CREATE INDEX IF NOT EXISTS idx_downtime_intervals_started ON downtime_intervals(started_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tanks_deleted_at ON tanks(deleted_at) WHERE deleted_at IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_tank_admin_audit_tank ON tank_admin_audit(tank_number, performed_at DESC);
+    `);
+    const phase2Indexes =
+      (phase2SchemaSql && phase2SchemaSql.PHASE2_INDEXES_SQL) ||
+      `
 CREATE INDEX IF NOT EXISTS idx_stage_labor_sessions_tank ON stage_labor_sessions(tank_id);
 CREATE INDEX IF NOT EXISTS idx_stage_labor_sessions_machine ON stage_labor_sessions(machine_id);
 CREATE INDEX IF NOT EXISTS idx_stage_labor_sessions_status ON stage_labor_sessions(status);
@@ -787,7 +797,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_stage_labor_participants_open_employee
   WHERE left_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_test_attempts_tank ON test_attempts(tank_id);
 `;
-  await client.query(phase2Indexes);
+    await client.query(phase2Indexes);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  }
   const phase2Backfill =
     (phase2SchemaSql && phase2SchemaSql.PHASE2_BACKFILL_SQL) ||
     `
@@ -861,6 +876,7 @@ UPDATE machines SET workflow = 'winding' WHERE workflow = 'winding' OR name ILIK
   await ensureAssemblyDurationCorrectionsSchema(client, log);
   await ensureLaborHourCorrectionsSchema(client, log);
   await ensureFabEmployeesSchema(client, log);
+  await ensureMachineSessionPausesSchema(client, log);
   await ensurePhase3DomeSchema(client, log);
   await ensurePhase3DomeSoftDelete(client, log);
   await ensurePhase3DomePieceInstall(client, log);
@@ -927,7 +943,39 @@ async function ensureFabEmployeesSchema(client, log = console, opts = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
-      await client.query(FAB_EMPLOYEES_SQL);
+      const fastCheck = await client.query(
+        `SELECT COUNT(*)::int AS n
+         FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
+         WHERE ns.nspname = 'public'
+           AND c.relname IN ('fab_tank_workers', 'idx_fab_tank_workers_open_tank_piece_emp',
+                             'idx_fab_tank_workers_open_emp_machine', 'idx_fab_tank_workers_machine', 'idx_fab_tank_workers_tank')`
+      );
+      const colCheck = await client.query(
+        `SELECT COUNT(*)::int AS c FROM information_schema.columns
+         WHERE table_schema = 'public'
+           AND ((table_name = 'machines' AND column_name = 'fab_simplified')
+                OR (table_name = 'fab_tank_workers' AND column_name = 'hourly_rate'))`
+      );
+      if (Number(fastCheck.rows[0] && fastCheck.rows[0].n) === 5 && Number(colCheck.rows[0] && colCheck.rows[0].c) === 2) {
+        fabSchemaStatus.ready = true;
+        fabSchemaStatus.attempts = attempt;
+        fabSchemaStatus.last_error = null;
+        fabSchemaStatus.checked_at = new Date().toISOString();
+        return { ok: true, attempts: attempt, skipped: true };
+      }
+
+      await client.query('BEGIN');
+      try {
+        await client.query(`SELECT set_config('lock_timeout', '8000', true)`);
+        await client.query(`SELECT set_config('statement_timeout', '20000', true)`);
+        await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_KEY]);
+        await client.query(FAB_EMPLOYEES_SQL);
+        await client.query('COMMIT');
+      } catch (innerErr) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw innerErr;
+      }
+
       const { rows } = await client.query(
         `SELECT to_regclass('public.fab_tank_workers') AS t,
                 (SELECT COUNT(*)::int FROM information_schema.columns
@@ -968,6 +1016,80 @@ async function ensureFabEmployeesSchema(client, log = console, opts = {}) {
 }
 
 /**
+ * Additive session pause/resume interval ledger so resume never rewrites machine_sessions.started_at.
+ * Uses pg_class + transaction-scoped advisory lock (safe on Neon PgBouncer & concurrent Vercel
+ * serverless cold starts); idempotent and never modifies existing records.
+ */
+const MACHINE_SESSION_PAUSES_RELATIONS = [
+  'machine_session_pauses',
+  'idx_machine_session_pauses_session',
+  'idx_machine_session_pauses_open',
+];
+
+const MACHINE_SESSION_PAUSES_SQL = `
+CREATE TABLE IF NOT EXISTS machine_session_pauses (
+  id BIGSERIAL PRIMARY KEY,
+  session_id BIGINT NOT NULL REFERENCES machine_sessions(id) ON DELETE CASCADE,
+  pause_reason TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at TIMESTAMPTZ,
+  duration_ms BIGINT,
+  source TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_machine_session_pauses_session
+  ON machine_session_pauses (session_id, started_at);
+
+CREATE INDEX IF NOT EXISTS idx_machine_session_pauses_open
+  ON machine_session_pauses (session_id)
+  WHERE ended_at IS NULL;
+`;
+
+async function machineSessionPausesSchemaPresent(client) {
+  return relationsPresent(client, MACHINE_SESSION_PAUSES_RELATIONS);
+}
+
+async function ensureMachineSessionPausesSchema(client, log = console) {
+  try {
+    if (await machineSessionPausesSchemaPresent(client)) {
+      return { ok: true, created: false };
+    }
+    await client.query('BEGIN');
+    let created = false;
+    try {
+      await client.query(`SELECT set_config('lock_timeout', '8000', true)`);
+      await client.query(`SELECT set_config('statement_timeout', '20000', true)`);
+      await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_KEY]);
+      if (!(await machineSessionPausesSchemaPresent(client))) {
+        await client.query(MACHINE_SESSION_PAUSES_SQL);
+        created = true;
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    }
+    if (!(await machineSessionPausesSchemaPresent(client))) {
+      throw new Error('machine_session_pauses / indexes missing after migration');
+    }
+    if (created) log.log('[migration] machine_session_pauses ready');
+    return { ok: true, created };
+  } catch (err) {
+    (log.warn || log.error).call(log, '[migration] machine_session_pauses failed:', err.message);
+    return { ok: false, created: false, error: err.message };
+  }
+}
+
+async function ensureMachineSessionPausesReady(client) {
+  if (await machineSessionPausesSchemaPresent(client)) return;
+  const res = await ensureMachineSessionPausesSchema(client);
+  if (!res.ok) {
+    throw new Error(res.error || 'machine_session_pauses schema is not ready');
+  }
+}
+
+/**
  * Manager-only Assembly Duration correction audit (append-only).
  * Does not alter existing tank rows. Mirrors migrate-assembly-duration-corrections.sql.
  */
@@ -998,20 +1120,39 @@ CREATE INDEX IF NOT EXISTS idx_assembly_duration_corrections_when
 
 async function ensureAssemblyDurationCorrectionsSchema(client, log = console) {
   try {
-    await client.query(ASSEMBLY_DURATION_CORRECTIONS_SQL);
-    // Local DBs created with the first Method-A-only CHECK need an additive widen.
-    await client.query(`
-      DO $$
-      BEGIN
-        ALTER TABLE assembly_duration_corrections
-          DROP CONSTRAINT IF EXISTS assembly_duration_corrections_method_check;
-        ALTER TABLE assembly_duration_corrections
-          ADD CONSTRAINT assembly_duration_corrections_method_check
-          CHECK (method IN ('correct_duration', 'correct_start_time'));
-      EXCEPTION WHEN undefined_table THEN
-        NULL;
-      END $$;
-    `);
+    if (
+      await relationsPresent(client, [
+        'assembly_duration_corrections',
+        'idx_assembly_duration_corrections_tank',
+        'idx_assembly_duration_corrections_when',
+      ])
+    ) {
+      return;
+    }
+    await client.query('BEGIN');
+    try {
+      await client.query(`SELECT set_config('lock_timeout', '8000', true)`);
+      await client.query(`SELECT set_config('statement_timeout', '20000', true)`);
+      await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_KEY]);
+      await client.query(ASSEMBLY_DURATION_CORRECTIONS_SQL);
+      // Local DBs created with the first Method-A-only CHECK need an additive widen.
+      await client.query(`
+        DO $$
+        BEGIN
+          ALTER TABLE assembly_duration_corrections
+            DROP CONSTRAINT IF EXISTS assembly_duration_corrections_method_check;
+          ALTER TABLE assembly_duration_corrections
+            ADD CONSTRAINT assembly_duration_corrections_method_check
+            CHECK (method IN ('correct_duration', 'correct_start_time'));
+        EXCEPTION WHEN undefined_table THEN
+          NULL;
+        END $$;
+      `);
+      await client.query('COMMIT');
+    } catch (innerErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw innerErr;
+    }
   } catch (err) {
     log.warn('[migration] assembly_duration_corrections (noncritical):', err.message);
   }
@@ -1061,7 +1202,28 @@ CREATE INDEX IF NOT EXISTS idx_labor_hour_corrections_when
 
 async function ensureLaborHourCorrectionsSchema(client, log = console) {
   try {
-    await client.query(LABOR_HOUR_CORRECTIONS_SQL);
+    if (
+      await relationsPresent(client, [
+        'labor_hour_corrections',
+        'idx_labor_hour_corrections_source',
+        'idx_labor_hour_corrections_employee',
+        'idx_labor_hour_corrections_product',
+        'idx_labor_hour_corrections_when',
+      ])
+    ) {
+      return;
+    }
+    await client.query('BEGIN');
+    try {
+      await client.query(`SELECT set_config('lock_timeout', '8000', true)`);
+      await client.query(`SELECT set_config('statement_timeout', '20000', true)`);
+      await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_KEY]);
+      await client.query(LABOR_HOUR_CORRECTIONS_SQL);
+      await client.query('COMMIT');
+    } catch (innerErr) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw innerErr;
+    }
   } catch (err) {
     log.warn('[migration] labor_hour_corrections (noncritical):', err.message);
   }
@@ -1611,8 +1773,9 @@ async function runSchemaMigration(client, options = {}) {
 
     await ensureEmployeeShopsSchema(client, log);
     await ensureAssemblyDurationCorrectionsSchema(client, log);
-    await ensureFabEmployeesSchema(client, log);
-    await ensureLaborHourCorrectionsSchema(client, log);
+  await ensureFabEmployeesSchema(client, log);
+  await ensureMachineSessionPausesSchema(client, log);
+  await ensureLaborHourCorrectionsSchema(client, log);
     await ensurePhase3DomeSchema(client, log);
     await ensurePhase3DomeSoftDelete(client, log);
     await ensurePhase3DomePieceInstall(client, log);
@@ -1658,6 +1821,11 @@ module.exports = {
   ensureEmployeeShopsSchema,
   EMPLOYEE_SHOPS_SQL,
   ensureFabEmployeesSchema,
+  ensureMachineSessionPausesSchema,
+  ensureMachineSessionPausesReady,
+  machineSessionPausesSchemaPresent,
+  MACHINE_SESSION_PAUSES_RELATIONS,
+  MACHINE_SESSION_PAUSES_SQL,
   getFabSchemaStatus,
   FAB_EMPLOYEES_SQL,
   ensureAssemblyDurationCorrectionsSchema,

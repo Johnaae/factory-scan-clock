@@ -247,7 +247,7 @@
           </div>
           <p class="muted" id="tankLaborMeta" style="margin-top: 10px"></p>
           <p class="muted" id="tankLaborNote" style="margin-top: 4px; font-size: 12px">
-            FAB hours include Dome Install. Dome Shop hours are Dome Create plus Bulkhead manufacturing labor. Assembly includes correction labor. Testing is excluded. Total Labor Hours is the sum of the department columns.
+            Per-tank rows show tank-attributed labor (FAB includes Dome Install; Dome Shop is Dome + Bulkhead; Assembly includes correction; Testing excluded). GRAND TOTAL deduplicates overlapping employee intervals across tanks.
           </p>
         </div>
         <div class="card-body card-body--flush">
@@ -261,9 +261,10 @@
                   <th class="tank-labor-time">Assembly Hours</th>
                   <th class="tank-labor-time">Dome Shop Hours</th>
                   <th class="tank-labor-time">Total Labor Hours</th>
+                  <th class="tank-labor-time">Labor Cost</th>
                 </tr>
               </thead>
-              <tbody id="tankLaborBody"><tr><td colspan="6" class="muted">Select a date range and refresh.</td></tr></tbody>
+              <tbody id="tankLaborBody"><tr><td colspan="7" class="muted">Select a date range and refresh.</td></tr></tbody>
               <tfoot id="tankLaborFoot" hidden></tfoot>
             </table>
           </div>
@@ -909,7 +910,7 @@
     <script src="/machine-dashboard.js?v=13"></script>
     <script src="/team-dashboard.js?v=7"></script>
     <script src="/alert-sound.js?v=session-1"></script>
-    <script src="/manager.js?v=41"></script>
+    <script src="/manager.js?v=42"></script>
     <script>
       document.addEventListener('DOMContentLoaded', () => {
         if (window.FactoryI18n) {
