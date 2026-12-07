@@ -425,9 +425,74 @@ function createFabEmployees(pool, deps = {}) {
       params.push(Number(opts.excludeMachineId));
       sql += ` AND w.machine_id <> $${params.length}`;
     }
-    sql += ` LIMIT 1`;
+    if (opts && opts.exceptCard) {
+      params.push(Number(opts.exceptCard.tankId), Number(opts.exceptCard.pieceNumber), Number(opts.exceptCard.machineId));
+      sql += ` AND NOT (w.tank_id = $${params.length - 2} AND w.piece_number = $${params.length - 1} AND w.machine_id = $${params.length})`;
+    }
+    sql += ` ORDER BY w.assigned_at ASC, w.id ASC`;
     const { rows } = await client.query(sql, params);
     return rows[0] || null;
+  }
+
+  async function findOpenAssignmentsForEmployee(employeeId, client = pool, opts = {}) {
+    const params = [Number(employeeId)];
+    let sql = `SELECT w.*, t.tank_number, m.name AS machine_name, e.name AS employee_name, e.code AS employee_code
+       FROM fab_tank_workers w
+       JOIN tanks t ON t.id = w.tank_id
+       JOIN machines m ON m.id = w.machine_id
+       JOIN employees e ON e.id = w.employee_id
+       WHERE w.employee_id = $1 AND w.left_at IS NULL`;
+    if (opts && opts.excludeMachineId != null) {
+      params.push(Number(opts.excludeMachineId));
+      sql += ` AND w.machine_id <> $${params.length}`;
+    }
+    if (opts && opts.exceptCard) {
+      params.push(Number(opts.exceptCard.tankId), Number(opts.exceptCard.pieceNumber), Number(opts.exceptCard.machineId));
+      sql += ` AND NOT (w.tank_id = $${params.length - 2} AND w.piece_number = $${params.length - 1} AND w.machine_id = $${params.length})`;
+    }
+    sql += ` ORDER BY w.assigned_at ASC, w.id ASC`;
+    const { rows } = await client.query(sql, params);
+    return rows;
+  }
+
+  /**
+   * Legacy Phase-Based transfer closed the prior membership so the employee could join
+   * another team/kiosk. Simplified FAB previously rejected with employee_busy instead.
+   * Closing prior open fab_tank_workers rows (and their card membership) restores mobility
+   * without deleting history or double-counting labor.
+   */
+  async function releasePriorOpenAssignmentsForEmployee(client, employeeId, opts = {}) {
+    const empId = Number(employeeId);
+    const at = opts.at || new Date();
+    const prior = await findOpenAssignmentsForEmployee(empId, client, {
+      excludeMachineId: opts.excludeMachineId,
+      exceptCard: opts.exceptCard,
+    });
+    const released = [];
+    for (const row of prior) {
+      await closeWorkerRow(row.id, client, at);
+      if (row.session_id) {
+        const remaining = await loadOpenWorkers(row.tank_id, row.piece_number, row.machine_id, client);
+        await snapshotFabWorkersToSession(row.session_id, remaining, client);
+      }
+      try {
+        const team = await ensureInternalFabTeam({ id: row.machine_id }, client);
+        await closeMembershipForInternalTeam(team.id, empId, client, at, { machineId: row.machine_id });
+      } catch (_err) {
+        /* membership close is best-effort */
+      }
+      released.push({
+        worker_id: Number(row.id),
+        machine_id: Number(row.machine_id),
+        machine_name: row.machine_name || null,
+        tank_id: Number(row.tank_id),
+        tank_number: row.tank_number || null,
+        piece_number: Number(row.piece_number) || 1,
+        session_id: row.session_id != null ? Number(row.session_id) : null,
+        assigned_by: row.assigned_by || null,
+      });
+    }
+    return released;
   }
 
   async function closeWorkerRow(workerId, client = pool, at = new Date()) {
@@ -609,11 +674,34 @@ function createFabEmployees(pool, deps = {}) {
         body: { ok: false, error: 'tank_archived', message: 'Tank is completed. Restore before use.' },
       };
     }
+    if (st !== 'rework_required' && (tankRow.fab_completed_at || ['ready_for_assembly','assembly_in_progress','ready_for_testing','testing_in_progress','ready_for_dome_install','dome_installed'].includes(st))) {
+      return {
+        ok: false,
+        status: 403,
+        body: {
+          ok: false,
+          error: 'fab_complete_no_rework',
+          message: 'Tank has completed FAB and is not assigned for rework.',
+        },
+      };
+    }
 
     const pieceCount = Math.min(8, Math.max(1, Number(tankRow.piece_count) || 1));
     await ensureTankPieces(tankRow.id, pieceCount);
     const resolved = await resolvePieceForTank(tankRow.id, piece);
     if (!resolved.ok) return resolved;
+    if (st !== 'rework_required' && resolved.piece && String(resolved.piece.status || '').toLowerCase() === 'completed') {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          error: 'piece_completed',
+          message: `Piece ${piece} is already completed. Select another piece, or scan Tank Complete if all pieces are done.`,
+          pieces: resolved.pieces,
+        },
+      };
+    }
 
     await ensureWorkerHourlyRateColumn(pool);
     const client = await pool.connect();
@@ -716,21 +804,13 @@ function createFabEmployees(pool, deps = {}) {
             body: { ok: false, error: 'unknown_employee', message: 'Employee not found or inactive.' },
           };
         }
-        const openElse = await findOpenAssignmentForEmployee(empId, client, {
+        // Restore legacy mobility: auto-close prior Simplified assignments on other kiosks
+        // (history preserved via left_at). Same-machine multi-tank stays allowed.
+        await releasePriorOpenAssignmentsForEmployee(client, empId, {
           excludeMachineId: machine.id,
+          exceptCard: { tankId: tankRow.id, pieceNumber: piece, machineId: machine.id },
+          at: now,
         });
-        if (openElse) {
-          await client.query('ROLLBACK');
-          return {
-            ok: false,
-            status: 409,
-            body: {
-              ok: false,
-              error: 'employee_busy',
-              message: `${empRows[0].name} is already working on ${openElse.machine_name || 'another machine'} (tank ${openElse.tank_number} piece ${openElse.piece_number}).`,
-            },
-          };
-        }
         if (!existingByEmp.has(empId)) {
           const empRate = empRows[0].hourly_rate != null ? Number(empRows[0].hourly_rate) : null;
           await client.query(
@@ -850,21 +930,12 @@ function createFabEmployees(pool, deps = {}) {
           },
         };
       }
-      const openElse = await findOpenAssignmentForEmployee(empId, client, {
+      const now = new Date();
+      await releasePriorOpenAssignmentsForEmployee(client, empId, {
         excludeMachineId: machine.id,
+        exceptCard: { tankId: tid, pieceNumber: piece, machineId: machine.id },
+        at: now,
       });
-      if (openElse) {
-        await client.query('ROLLBACK');
-        return {
-          ok: false,
-          status: 409,
-          body: {
-            ok: false,
-            error: 'employee_busy',
-            message: `${empRows[0].name} is already working on ${openElse.machine_name || 'another machine'} (tank ${openElse.tank_number} piece ${openElse.piece_number}).`,
-          },
-        };
-      }
 
       const { rows: activeSessRows } = await client.query(
         `SELECT id, tank_id, piece_number, status, stopped_at, finished_at
@@ -876,7 +947,6 @@ function createFabEmployees(pool, deps = {}) {
       );
       const activeSession = activeSessRows[0] && !activeSessRows[0].finished_at ? activeSessRows[0] : null;
 
-      const now = new Date();
       const team = await ensureInternalFabTeam(machine, client);
       const empRate = empRows[0].hourly_rate != null ? Number(empRows[0].hourly_rate) : null;
       await client.query(
@@ -925,7 +995,9 @@ function createFabEmployees(pool, deps = {}) {
       return { ok: false, status: 404, body: { ok: false, error: 'not_assigned', message: 'Employee is not on this piece.' } };
     }
     const remaining = await loadOpenWorkers(tid, piece, machine.id);
-    if (remaining.length <= 1) {
+    // Allow clearing the last employee on a confirmed-but-not-started card so operators
+    // can free stale assignments without End Shift. Keep the guard once labor has started.
+    if (remaining.length <= 1 && rows[0].session_id != null) {
       return {
         ok: false,
         status: 409,
@@ -944,12 +1016,25 @@ function createFabEmployees(pool, deps = {}) {
       const workers = await loadOpenWorkers(tid, piece, machine.id);
       await snapshotFabWorkersToSession(rows[0].session_id, workers, pool);
     }
+    const remainingWorkers = await loadOpenWorkers(tid, piece, machine.id);
+    const { rows: empInfo } = await pool.query(
+      `SELECT id, code, name FROM employees WHERE id = $1`,
+      [empId]
+    );
+    const employee = empInfo[0]
+      ? { id: Number(empInfo[0].id), code: empInfo[0].code, name: empInfo[0].name }
+      : { id: empId };
     return {
       ok: true,
       status: 200,
       body: {
         ok: true,
-        employees: await loadOpenWorkers(tid, piece, machine.id),
+        action: 'employee_out',
+        card_scoped: true,
+        employee,
+        employees: remainingWorkers,
+        confirmation_line: `${employee.name || employee.code || 'Employee'} marked out.`,
+        message: `${employee.name || employee.code || 'Employee'} marked out.`,
       },
     };
   }
@@ -1117,16 +1202,18 @@ function createFabEmployees(pool, deps = {}) {
       [mid]
     );
     const cards = [];
+    const seenTankIds = new Set();
     for (const key of keys) {
       const tankId = Number(key.tank_id);
       const pieceNumber = Number(key.piece_number) || 1;
       const { rows: tankRows } = await pool.query(
-        `SELECT id, tank_number, status, piece_count, current_piece_number
+        `SELECT id, tank_number, status, piece_count, current_piece_number, fab_completed_at
          FROM tanks WHERE id = $1`,
         [tankId]
       );
       const tank = tankRows[0];
       if (!tank) continue;
+      seenTankIds.add(tankId);
       const workers = await loadOpenWorkers(tankId, pieceNumber, mid);
       let session = null;
       if (typeof getOpenSessionsForMachine === 'function') {
@@ -1144,6 +1231,21 @@ function createFabEmployees(pool, deps = {}) {
             ? Math.max(0, Date.now() - new Date(session.started_at).getTime())
             : 0;
       const stopReason = session ? String(session.stop_reason || '').toLowerCase() : '';
+      const pieceCount = Math.min(8, Math.max(1, Number(tank.piece_count) || 1));
+      let piecesComplete = false;
+      try {
+        if (typeof ensureTankPieces === 'function') await ensureTankPieces(tankId, pieceCount);
+        const { rows: pieceRows } = await pool.query(
+          `SELECT piece_number, status FROM tank_pieces
+           WHERE tank_id = $1 AND piece_number BETWEEN 1 AND $2`,
+          [tankId, pieceCount]
+        );
+        piecesComplete =
+          pieceRows.length >= pieceCount &&
+          pieceRows.every((p) => String(p.status || '').toLowerCase() === 'completed');
+      } catch (_err) {
+        piecesComplete = false;
+      }
       let status = 'confirmed';
       if (session) {
         if (session.status === 'running') status = 'running';
@@ -1151,6 +1253,8 @@ function createFabEmployees(pool, deps = {}) {
         else if (stopReason === 'downtime') status = 'downtime';
         else if (stopReason === 'qa_qc') status = 'qa_qc';
         else if (session.status === 'stopped') status = 'paused';
+      } else if (piecesComplete && !tank.fab_completed_at && normalizeTankStatus(tank.status) !== 'rework_required') {
+        status = 'ready_for_tank_complete';
       } else if (!workers.length) {
         status = 'idle';
       }
@@ -1159,21 +1263,25 @@ function createFabEmployees(pool, deps = {}) {
         tank_number: tank.tank_number,
         piece_number: pieceNumber,
         tank_status: tank.status,
+        fab_completed_at: tank.fab_completed_at || null,
+        all_pieces_complete: piecesComplete,
         status,
         status_label:
           status === 'running'
             ? 'Working'
             : status === 'confirmed'
               ? 'NOT STARTED'
-              : status === 'lunch'
-                ? 'Lunch'
-                : status === 'downtime'
-                  ? 'Downtime'
-                  : status === 'qa_qc'
-                    ? 'QA/QC'
-                    : status === 'paused'
-                      ? 'Paused'
-                      : 'Idle',
+              : status === 'ready_for_tank_complete'
+                ? 'Ready for Tank Complete'
+                : status === 'lunch'
+                  ? 'Lunch'
+                  : status === 'downtime'
+                    ? 'Downtime'
+                    : status === 'qa_qc'
+                      ? 'QA/QC'
+                      : status === 'paused'
+                        ? 'Paused'
+                        : 'Idle',
         workers: workers.map((w) => ({
           employee_id: w.employee_id,
           id: w.employee_id,
@@ -1190,6 +1298,63 @@ function createFabEmployees(pool, deps = {}) {
         labor_display: session ? formatMsClock(labor) : '—',
         confirmed: workers.length > 0,
         labor_started: Boolean(session),
+        ready_for_tank_complete: status === 'ready_for_tank_complete' || (piecesComplete && !tank.fab_completed_at),
+      });
+    }
+
+    // After the last Piece Complete the open card disappears, which previously hid Tank Complete.
+    // Surface tanks this machine finished whose pieces are all done but FAB was never released.
+    const { rows: readyTanks } = await pool.query(
+      `SELECT t.id, t.tank_number, t.status, t.piece_count, t.current_piece_number, t.fab_completed_at
+       FROM tanks t
+       WHERE t.fab_completed_at IS NULL
+         AND LOWER(TRIM(COALESCE(t.status, ''))) IN ('active', 'paused', 'waiting')
+         AND EXISTS (
+           SELECT 1 FROM machine_sessions ms
+           WHERE ms.tank_id = t.id AND ms.machine_id = $1 AND ms.finished_at IS NOT NULL
+         )
+         AND COALESCE(t.piece_count, 1) > 0
+         AND NOT EXISTS (
+           SELECT 1 FROM tank_pieces tp
+           WHERE tp.tank_id = t.id
+             AND tp.piece_number BETWEEN 1 AND COALESCE(t.piece_count, 1)
+             AND LOWER(TRIM(COALESCE(tp.status, ''))) <> 'completed'
+         )
+         AND (
+           SELECT COUNT(*)::int FROM tank_pieces tp
+           WHERE tp.tank_id = t.id
+             AND tp.piece_number BETWEEN 1 AND COALESCE(t.piece_count, 1)
+             AND LOWER(TRIM(COALESCE(tp.status, ''))) = 'completed'
+         ) >= COALESCE(t.piece_count, 1)
+       ORDER BY t.updated_at DESC NULLS LAST
+       LIMIT 12`,
+      [mid]
+    );
+    for (const tank of readyTanks) {
+      const tankId = Number(tank.id);
+      if (seenTankIds.has(tankId)) continue;
+      const pieceNumber = Math.min(
+        8,
+        Math.max(1, Number(tank.current_piece_number) || Number(tank.piece_count) || 1)
+      );
+      cards.push({
+        tank_id: tankId,
+        tank_number: tank.tank_number,
+        piece_number: pieceNumber,
+        tank_status: tank.status,
+        fab_completed_at: null,
+        all_pieces_complete: true,
+        status: 'ready_for_tank_complete',
+        status_label: 'Ready for Tank Complete',
+        workers: [],
+        session: null,
+        production_running_ms: 0,
+        production_running_display: '—',
+        labor_ms: 0,
+        labor_display: '—',
+        confirmed: false,
+        labor_started: false,
+        ready_for_tank_complete: true,
       });
     }
     return cards;
@@ -1472,6 +1637,8 @@ function createFabEmployees(pool, deps = {}) {
     snapshotFabWorkersToSession,
     openMembershipForInternalTeam,
     closeMembershipForInternalTeam,
+    findOpenAssignmentForEmployee,
+    releasePriorOpenAssignmentsForEmployee,
   };
 }
 

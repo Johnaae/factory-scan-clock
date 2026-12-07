@@ -519,34 +519,34 @@
             <p id="machineLabel" class="wk-sub">Winding Machine</p>
           </div>
           <div id="kioskLangMount" class="lang-bar"></div>
-          <button id="logoutBtn" type="button" class="btn-secondary">Exit Kiosk</button>
+          <button id="logoutBtn" type="button" class="btn-secondary" data-i18n="fk.exitKiosk">Exit Kiosk</button>
         </div>
       </header>
       <!-- Simplified Fabrication workflow (Assembly-style progressive steps). -->
       <section class="kiosk-card scan-panel" id="fabSimplifiedRoot" hidden>
         <div class="scan-panel-head">
-          <h2 id="fabWorkflowTitle">Fabrication — Scan Tank</h2>
-          <p id="fabWorkflowSub">Scan or enter a tank number. No team barcode required.</p>
+          <h2 id="fabWorkflowTitle" data-i18n="fk.scan.title">Fabrication — Scan Tank</h2>
+          <p id="fabWorkflowSub" data-i18n="fk.scan.sub">Scan or enter a tank number. No team barcode required.</p>
         </div>
         <input id="fabScannerTrap" type="text" class="scanner-trap-input" tabindex="0" inputmode="none" autocomplete="off" readonly aria-label="Scanner" />
         <form id="fabScanForm" class="scan-input-row" autocomplete="off">
-          <label for="fabManualBarcodeInput">Manual entry / scan</label>
+          <label for="fabManualBarcodeInput" data-i18n="fk.scan.label">Manual entry / scan</label>
           <div class="scan-input-wrap scan-input-wrap--scanner">
-            <input id="fabManualBarcodeInput" type="text" inputmode="text" enterkeyhint="done" placeholder="Scan or enter tank number" autocomplete="off" />
-            <button id="fabScanButton" type="button" class="scan-submit-btn">Scan</button>
+            <input id="fabManualBarcodeInput" type="text" inputmode="text" enterkeyhint="done" placeholder="Scan or enter tank number" autocomplete="off" data-i18n-placeholder="fk.scan.ph.tank" />
+            <button id="fabScanButton" type="button" class="scan-submit-btn" data-i18n="fk.scan.btn">Scan</button>
           </div>
         </form>
         <p id="fabScanWarning" class="scan-warning" role="alert" hidden></p>
 
         <!-- Step 2+: tank confirmed (read-only) -->
         <div id="fabTankInfo" class="fab-tank-info" hidden>
-          <span class="fab-tank-info-label">Tank</span>
+          <span class="fab-tank-info-label" data-i18n="fk.tank">Tank</span>
           <strong id="fabTankInfoValue" class="fab-tank-info-value">—</strong>
         </div>
 
         <!-- Step 2: piece selection (after valid tank) -->
         <div id="fabPieceStep" class="fab-assign-panel ak-select-panel" hidden>
-          <label for="fabPieceSelect">Select Piece</label>
+          <label for="fabPieceSelect" data-i18n="fk.piece.select">Select Piece</label>
           <div class="fab-assign-row ak-select-row">
             <select id="fabPieceSelect" aria-label="Select Piece">
               <option value="">Select piece…</option>
@@ -556,22 +556,22 @@
 
         <!-- Step 3: employees (only after piece selected) -->
         <div id="fabEmployeeStep" class="fab-assign-panel ak-select-panel" hidden>
-          <label for="fabEmployeeSelect">Select Employees</label>
+          <label for="fabEmployeeSelect" data-i18n="fk.employee.select">Select Employees</label>
           <div class="fab-assign-row ak-select-row">
             <select id="fabEmployeeSelect" aria-label="Select Employees">
               <option value="">Add employee…</option>
             </select>
-            <button type="button" class="btn-secondary btn-touch" id="btnFabAddEmployee">Add</button>
+            <button type="button" class="btn-secondary btn-touch" id="btnFabAddEmployee" data-i18n="fk.employee.add">Add</button>
           </div>
           <div id="fabEmployeeChips" class="fab-employee-chips ak-team-badges" aria-live="polite"></div>
-          <p id="fabEmployeesEmpty" class="fab-hint ak-hint" hidden>No eligible Fabrication employees. Ask a manager to assign shop Fabrication.</p>
-          <button type="button" class="btn-primary btn-touch" id="btnFabConfirm" disabled>CONFIRM EMPLOYEES</button>
-          <p class="fab-hint ak-hint">Confirm does not start labor. Press START on the production card when ready.</p>
+          <p id="fabEmployeesEmpty" class="fab-hint ak-hint" hidden data-i18n="fk.employee.none">No eligible Fabrication employees. Ask a manager to assign shop Fabrication.</p>
+          <button type="button" class="btn-primary btn-touch" id="btnFabConfirm" disabled data-i18n="fk.btn.confirm">CONFIRM EMPLOYEES</button>
+          <p class="fab-hint ak-hint" data-i18n="fk.hint.noLabor">Confirm does not start labor. Press START on the production card when ready.</p>
         </div>
 
         <div id="fabDomeInstallPanel" class="dome-install-panel" hidden></div>
         <div id="fabProductionCards" class="ak-team-grid fab-card-grid" aria-live="polite"></div>
-        <div id="fabCardsEmpty" class="ak-empty" hidden>No Fabrication production yet. Scan a tank to begin.</div>
+        <div id="fabCardsEmpty" class="ak-empty" hidden data-i18n="fk.cards.empty">No Fabrication production yet. Scan a tank to begin.</div>
       </section>
 
       <!-- Legacy winding workflow (team + phases). Hidden when fab_simplified. -->
@@ -802,6 +802,7 @@
     </div>
     <script src="/i18n.js"></script>
     <script src="/dome-i18n.js?v=25"></script>
-    <script src="/machine-kiosk.js?v=30"></script>
+    <script src="/fab-kiosk-i18n.js?v=2"></script>
+    <script src="/machine-kiosk.js?v=32"></script>
   </body>
 </html>

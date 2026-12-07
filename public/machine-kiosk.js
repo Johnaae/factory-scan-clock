@@ -174,6 +174,7 @@ let fabFocusedCardKey = null;
 /** When true, keep employee step visible after confirm (card "Add Employee"). */
 let fabManagingEmployees = false;
 const DOME_I18N = window.DomeI18n || null;
+const FAB_I18N = window.FabI18n || null;
 const DOME_ONLY_ERRORS = new Set([
   'dome_install_only',
   'dome_install_active',
@@ -189,6 +190,17 @@ const DOME_ONLY_ERRORS = new Set([
 ]);
 function domeTr(key, vars) {
   return DOME_I18N ? DOME_I18N.tr(key, vars) : key;
+}
+function ft(key, vars) {
+  if (FAB_I18N && typeof FAB_I18N.tr === 'function') return FAB_I18N.tr(key, vars);
+  if (window.FactoryI18n && typeof window.FactoryI18n.t === 'function') {
+    const v = window.FactoryI18n.t(key);
+    if (v && v !== key) return v;
+  }
+  return (vars && vars.fallback) || key;
+}
+function ftServer(message) {
+  return FAB_I18N && typeof FAB_I18N.trServer === 'function' ? FAB_I18N.trServer(message) : message;
 }
 
 const MAX_TANK_PIECES = 8;
@@ -331,13 +343,14 @@ async function api(url, opts) {
 }
 
 function warn(msg) {
+  const text = msg ? ftServer(msg) : '';
   if (fabSimplified && els.fabScanWarning) {
-    els.fabScanWarning.hidden = !msg;
-    els.fabScanWarning.textContent = msg || '';
+    els.fabScanWarning.hidden = !text;
+    els.fabScanWarning.textContent = text || '';
   }
   if (!els.warning) return;
-  els.warning.hidden = !msg;
-  els.warning.textContent = msg || '';
+  els.warning.hidden = !text;
+  els.warning.textContent = text || '';
 }
 
 function confirmerPayload() {
@@ -363,11 +376,15 @@ function closeEmployeeOutModal() {
 }
 
 function showEmployeeOutConfirm(emp) {
+  if (employeeOutSubmitting) return;
   employeeOutPick = emp;
   if (els.employeeOutConfirm) {
     els.employeeOutConfirm.hidden = false;
     const label = emp.name || emp.code || 'Employee';
-    els.employeeOutConfirm.textContent = `Confirm Employee Out — ${label}?`;
+    els.employeeOutConfirm.textContent = ft('fk.empOut.confirm', {
+      name: label,
+      fallback: `Confirm Employee Out — ${label}?`,
+    });
   }
   if (els.btnConfirmEmployeeOut) {
     els.btnConfirmEmployeeOut.hidden = false;
@@ -393,7 +410,9 @@ function renderEmployeeOutList(employees) {
   if (!list.length) {
     if (els.employeeOutEmpty) {
       els.employeeOutEmpty.hidden = false;
-      els.employeeOutEmpty.textContent = 'No active employees available.';
+      els.employeeOutEmpty.textContent = ft('fk.empOut.emptyActive', {
+        fallback: 'No active employees available.',
+      });
     }
     return;
   }
@@ -430,13 +449,17 @@ async function openEmployeeOutModal() {
   els.employeeOutModal.classList.add('show');
   if (els.employeeOutHint) {
     els.employeeOutHint.textContent = fabSimplified
-      ? 'Select an active employee. Production continues for the remaining employees.'
-      : 'Select an active employee. Production continues for the rest of the team.';
+      ? ft('fk.empOut.hintFab', {
+          fallback: 'Select an active employee. Production continues for the remaining employees.',
+        })
+      : ft('fk.empOut.hint', {
+          fallback: 'Select an active employee. Production continues for the rest of the team.',
+        });
   }
   if (els.employeeOutList) els.employeeOutList.innerHTML = '';
   if (els.employeeOutEmpty) {
     els.employeeOutEmpty.hidden = false;
-    els.employeeOutEmpty.textContent = 'Loading…';
+    els.employeeOutEmpty.textContent = ft('fk.empOut.loading', { fallback: 'Loading…' });
   }
   if (els.employeeOutConfirm) els.employeeOutConfirm.hidden = true;
   if (els.btnConfirmEmployeeOut) els.btnConfirmEmployeeOut.hidden = true;
@@ -468,6 +491,8 @@ async function confirmEmployeeOut() {
   if (!employeeOutPick || !employeeOutPick.id || employeeOutSubmitting) return;
   employeeOutSubmitting = true;
   if (els.btnConfirmEmployeeOut) els.btnConfirmEmployeeOut.disabled = true;
+  // Freeze the pick so a second click / re-select cannot retarget mid-request.
+  const picked = employeeOutPick;
   const card =
     fabSimplified && pendingTank && pendingPiece != null
       ? (fabProductionCards || []).find(
@@ -476,25 +501,74 @@ async function confirmEmployeeOut() {
             Number(c.piece_number) === Number(pendingPiece)
         )
       : null;
-  const { res, data } = await api(`${API}/employee-out`, {
-    method: 'POST',
-    body: JSON.stringify({
-      employee_id: employeeOutPick.id,
-      ...(card
-        ? { tank_id: Number(card.tank_id), piece_number: Number(card.piece_number) }
-        : {}),
-    }),
-  });
-  employeeOutSubmitting = false;
-  if (!res.ok || !data.ok) {
+  let res;
+  let data;
+  try {
+    ({ res, data } = await api(`${API}/employee-out`, {
+      method: 'POST',
+      body: JSON.stringify({
+        employee_id: picked.id,
+        ...(card
+          ? { tank_id: Number(card.tank_id), piece_number: Number(card.piece_number) }
+          : fabSimplified && fabFocusedCardKey
+            ? (() => {
+                const focused = (fabProductionCards || []).find(
+                  (c) => fabCardKey(c.tank_id, c.piece_number) === fabFocusedCardKey
+                );
+                return focused
+                  ? { tank_id: Number(focused.tank_id), piece_number: Number(focused.piece_number) }
+                  : {};
+              })()
+            : {}),
+      }),
+    }));
+  } catch (err) {
+    employeeOutSubmitting = false;
+    if (els.btnConfirmEmployeeOut) els.btnConfirmEmployeeOut.disabled = false;
+    warn((err && err.message) || 'Could not mark employee out.');
+    return;
+  }
+  if (!res.ok || !data || !data.ok) {
+    employeeOutSubmitting = false;
     if (els.btnConfirmEmployeeOut) els.btnConfirmEmployeeOut.disabled = false;
     warn((data && data.message) || 'Could not mark employee out.');
-    if (data && data.error === 'not_on_shift') {
+    if (data && (data.error === 'not_on_shift' || data.error === 'not_assigned')) {
+      // Refresh the list in-place; keep modal open only for genuine recoverable list changes.
       await openEmployeeOutModal();
     }
     return;
   }
-  await consumeScanResult(data);
+  // Success: close immediately so a stale Confirm cannot fire a second remove.
+  // Clear before any refresh so polling/re-render cannot resurrect the confirm UI.
+  const successName = (data.employee && data.employee.name) || picked.name || picked.code || 'Employee';
+  closeEmployeeOutModal();
+  pendingConfirmer = null;
+  if (data.action === 'employee_out') {
+    // consumeScanResult also closes + warns; keep a single user-facing message there.
+    await consumeScanResult({
+      ...data,
+      confirmation_line:
+        data.confirmation_line ||
+        data.message ||
+        ft('fk.empOut.markedOut', {
+          name: successName,
+          fallback: `${successName} marked out.`,
+        }),
+    });
+  } else {
+    warn(
+      data.confirmation_line ||
+        data.message ||
+        ft('fk.empOut.markedOut', {
+          name: successName,
+          fallback: `${successName} marked out.`,
+        })
+    );
+    await loadConfig();
+    if (fabSimplified) renderFabSimplifiedUi();
+    else renderUi();
+    focusScanInput();
+  }
 }
 
 function isEmployeeOutBarcode(value) {
@@ -1140,6 +1214,7 @@ function fabWarn(msg, tone) {
       return;
     }
     const resolved = tone || inferFabMsgTone(msg);
+    msg = ftServer(msg);
     els.fabScanWarning.classList.add(`fab-msg--${resolved}`);
     els.fabScanWarning.hidden = false;
     els.fabScanWarning.textContent = msg;
@@ -1169,15 +1244,18 @@ function renderFabPieceSelect() {
   if (!els.fabPieceSelect) return;
   const list = configuredPieces();
   const count = clampPieceCount(pieceCount || list.length || 0, 0);
-  const opts = ['<option value="">Select piece…</option>'];
+  const opts = [`<option value="">${ft('fk.piece.selectPh', { fallback: 'Select piece…' })}</option>`];
   for (let n = 1; n <= Math.max(1, count); n += 1) {
     if (!count) break;
     const p = list.find((x) => Number(x.piece_number) === n);
     const done = p && String(p.status) === 'completed';
+    const label = done
+      ? ft('fk.piece.optionDone', { n, fallback: `Piece ${n} (completed)` })
+      : ft('fk.piece.option', { n, fallback: `Piece ${n}` });
     opts.push(
-      `<option value="${n}" ${pendingPiece != null && Number(pendingPiece) === n ? 'selected' : ''}>Piece ${n}${
-        done ? ' (complete)' : ''
-      }</option>`
+      `<option value="${n}" ${pendingPiece != null && Number(pendingPiece) === n ? 'selected' : ''}${
+        done ? ' disabled' : ''
+      }>${escapeHtml(label)}</option>`
     );
   }
   els.fabPieceSelect.innerHTML = opts.join('');
@@ -1187,7 +1265,7 @@ function renderFabPieceSelect() {
 function renderFabEmployeeSelect() {
   if (!els.fabEmployeeSelect) return;
   const selected = new Set(fabPendingEmployeeIds.map(Number));
-  const opts = ['<option value="">Add employee…</option>'];
+  const opts = [`<option value="">${ft('fk.employee.addPh', { fallback: 'Add employee…' })}</option>`];
   for (const e of fabShopEmployees) {
     if (selected.has(Number(e.id))) continue;
     opts.push(
@@ -1292,115 +1370,133 @@ function renderFabProductionCard(card) {
     .map((w) => w.name || '')
     .filter(Boolean)
     .join(', ');
-  const notStarted = status === 'confirmed' && !card.labor_started;
+  const readyTankComplete = Boolean(card.ready_for_tank_complete || status === 'ready_for_tank_complete' || card.all_pieces_complete);
+  const notStarted = status === 'confirmed' && !card.labor_started && !readyTankComplete;
   const stateClass =
     status === 'running'
       ? 'is-working'
-      : notStarted
-        ? 'is-not-started'
-        : status === 'lunch'
-          ? 'is-lunch'
-          : status === 'downtime' || status === 'qa_qc' || status === 'paused'
-            ? `is-${status === 'paused' ? 'paused' : status}`
-            : '';
-  const badgeLabel = notStarted ? 'NOT STARTED' : card.status_label || status;
-  const badgeTone = notStarted
+      : readyTankComplete && !card.labor_started
+        ? 'is-ready-complete'
+        : notStarted
+          ? 'is-not-started'
+          : status === 'lunch'
+            ? 'is-lunch'
+            : status === 'downtime' || status === 'qa_qc' || status === 'paused'
+              ? `is-${status === 'paused' ? 'paused' : status}`
+              : '';
+  const badgeLabel = readyTankComplete && !card.labor_started
+    ? ft('fk.status.readyTankComplete', { fallback: 'Ready for Tank Complete' })
+    : notStarted
+      ? ft('fk.status.notStarted', { fallback: 'NOT STARTED' })
+      : ft(`fk.status.${status}`, { fallback: card.status_label || status });
+  const badgeTone = readyTankComplete && !card.labor_started
     ? 'ready'
-    : status === 'running'
-      ? 'working'
-      : status === 'lunch'
-        ? 'lunch'
-        : status === 'paused'
-          ? 'paused'
-          : status === 'downtime'
-            ? 'downtime'
-            : status === 'qa_qc'
-              ? 'qa'
-              : 'ready';
+    : notStarted
+      ? 'ready'
+      : status === 'running'
+        ? 'working'
+        : status === 'lunch'
+          ? 'lunch'
+          : status === 'paused'
+            ? 'paused'
+            : status === 'downtime'
+              ? 'downtime'
+              : status === 'qa_qc'
+                ? 'qa'
+                : 'ready';
   const actions = [];
-  if (notStarted) {
+  if (notStarted && !readyTankComplete) {
     actions.push(
       `<button type="button" class="btn-primary btn-touch btn-touch--start-work" data-fab-action="start" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">START</button>`
+      )}">${ft('fk.btn.start', { fallback: 'START' })}</button>`
     );
   }
   if (status === 'running') {
     actions.push(
       `<button type="button" class="btn-secondary btn-touch" data-fab-action="lunch" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Lunch</button>`
+      )}">${ft('fk.btn.lunch', { fallback: 'Lunch' })}</button>`
     );
     actions.push(
       `<button type="button" class="btn-secondary btn-touch btn-touch--downtime" data-fab-action="downtime" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Downtime</button>`
+      )}">${ft('fk.btn.downtime', { fallback: 'Downtime' })}</button>`
     );
   }
   if (status === 'lunch' || status === 'paused' || status === 'downtime') {
     actions.push(
       `<button type="button" class="btn-primary btn-touch" data-fab-action="resume" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Resume</button>`
+      )}">${ft('fk.btn.resume', { fallback: 'Resume' })}</button>`
     );
   }
   if (status === 'qa_qc') {
     actions.push(
       `<button type="button" class="btn-primary btn-touch btn-touch--resolve-qa" data-fab-action="resolve_qa" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Resolve QA/QC</button>`
+      )}">${ft('fk.btn.resolveQa', { fallback: 'Resolve QA/QC' })}</button>`
     );
   }
   if (card.labor_started || status === 'running' || status === 'paused' || status === 'downtime' || status === 'lunch') {
     actions.push(
       `<button type="button" class="btn-secondary btn-touch btn-touch--qa-qc" data-fab-action="qa_qc" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">QA/QC</button>`
+      )}">${ft('fk.btn.qaqc', { fallback: 'QA/QC' })}</button>`
     );
     actions.push(
       `<button type="button" class="btn-secondary btn-touch" data-fab-action="correction" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Correction</button>`
+      )}">${ft('fk.btn.correction', { fallback: 'Correction' })}</button>`
     );
     actions.push(
       `<button type="button" class="btn-primary btn-touch" data-fab-action="piece_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Piece Complete</button>`
+      )}">${ft('fk.btn.pieceComplete', { fallback: 'Piece Complete' })}</button>`
     );
     actions.push(
       `<button type="button" class="btn-primary btn-touch" data-fab-action="tank_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Tank Complete</button>`
+      )}">${ft('fk.btn.tankComplete', { fallback: 'Tank Complete' })}</button>`
     );
     actions.push(
       `<button type="button" class="btn-secondary btn-touch" data-fab-action="end_shift" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">End Shift</button>`
+      )}">${ft('fk.btn.endShift', { fallback: 'End Shift' })}</button>`
+    );
+  } else if (readyTankComplete) {
+    // All pieces done but FAB not released — keep Tank Complete available even with no open session.
+    actions.push(
+      `<button type="button" class="btn-primary btn-touch" data-fab-action="tank_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
+        card.tank_number || ''
+      )}">${ft('fk.btn.tankComplete', { fallback: 'Tank Complete' })}</button>`
     );
   }
-  actions.push(
-    `<button type="button" class="btn-secondary btn-touch" data-fab-action="manage_employees" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
-      card.tank_number || ''
-    )}">Add Employee</button>`
-  );
+  if (!(readyTankComplete && !workers.length && !card.labor_started)) {
+    actions.push(
+      `<button type="button" class="btn-secondary btn-touch" data-fab-action="manage_employees" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
+        card.tank_number || ''
+      )}">${ft('fk.btn.addEmployee', { fallback: 'Add Employee' })}</button>`
+    );
+  }
   if (workers.length) {
     actions.push(
       `<button type="button" class="btn-secondary btn-touch btn-touch--employee-out" data-fab-action="employee_out" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Employee Out</button>`
+      )}">${ft('fk.btn.employeeOut', { fallback: 'Employee Out' })}</button>`
     );
   }
   actions.push(
     `<button type="button" class="btn-secondary btn-touch" data-fab-action="notes" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
       card.tank_number || ''
-    )}">Notes</button>`
+    )}">${ft('fk.btn.notes', { fallback: 'Notes' })}</button>`
   );
   // Dome Install belongs on the production card when available for this tank.
   if (domeInstallAvailable || domeInstallMode) {
     actions.push(
       `<button type="button" class="btn-primary btn-touch btn-touch--bulkhead" data-fab-action="dome_install" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
-      )}">Dome Install</button>`
+      )}">${ft('fk.btn.domeInstall', { fallback: 'Dome Install' })}</button>`
     );
   }
   const prodDisplay = card.labor_started ? card.production_running_display || '—' : '—';
@@ -1408,17 +1504,17 @@ function renderFabProductionCard(card) {
   return `<section class="ak-team-card fab-prod-card ${stateClass}" data-fab-card="${key}" data-tank-id="${tankId}" data-piece="${piece}">
     <div class="ak-team-head fab-prod-head">
       <div class="fab-prod-identity">
-        <h2 class="fab-prod-tank">Tank ${escapeHtml(card.tank_number || '')}</h2>
-        <p class="fab-prod-piece">Piece ${piece}</p>
+        <h2 class="fab-prod-tank">${ft('fk.tank', { fallback: 'Tank' })} ${escapeHtml(card.tank_number || '')}</h2>
+        <p class="fab-prod-piece">${ft('fk.card.piece', { n: piece, fallback: `Piece ${piece}` })}</p>
       </div>
       <div class="ak-team-badges"><span class="ak-badge fab-prod-badge fab-badge--${badgeTone}">${escapeHtml(badgeLabel)}</span></div>
     </div>
-    <p class="ak-roster fab-roster"><span class="ak-roster-label">Employees</span>${escapeHtml(names || '—')}</p>
+    <p class="ak-roster fab-roster"><span class="ak-roster-label">${ft('fk.card.employees', { fallback: 'Employees' })}</span>${escapeHtml(names || '—')}</p>
     <div class="ak-metrics fab-metrics">
-      <div class="ak-metric fab-metric"><span class="ak-metric-label fab-metric-label">Production</span><span class="ak-metric-value fab-metric-value" data-fab-run="${key}">${escapeHtml(
+      <div class="ak-metric fab-metric"><span class="ak-metric-label fab-metric-label">${ft('fk.card.production', { fallback: 'Production' })}</span><span class="ak-metric-value fab-metric-value" data-fab-run="${key}">${escapeHtml(
         prodDisplay
       )}</span></div>
-      <div class="ak-metric fab-metric"><span class="ak-metric-label fab-metric-label">Labor</span><span class="ak-metric-value fab-metric-value" data-fab-labor="${key}">${escapeHtml(
+      <div class="ak-metric fab-metric"><span class="ak-metric-label fab-metric-label">${ft('fk.card.labor', { fallback: 'Labor' })}</span><span class="ak-metric-value fab-metric-value" data-fab-labor="${key}">${escapeHtml(
         laborDisplay
       )}</span></div>
     </div>
@@ -1444,23 +1540,35 @@ function renderFabSimplifiedUi() {
   if (els.fabWorkflowTitle) {
     const confirmed = fabHasConfirmedCardForPending();
     if (!pendingTank) {
-      els.fabWorkflowTitle.textContent = 'Fabrication — Scan Tank';
+      els.fabWorkflowTitle.textContent = ft('fk.step.scanTank', { fallback: 'Fabrication — Scan Tank' });
       if (els.fabWorkflowSub)
-        els.fabWorkflowSub.textContent = 'Scan or enter a tank number. No team barcode required.';
+        els.fabWorkflowSub.textContent = ft('fk.step.subTank', { fallback: 'Scan or enter a tank number. No team barcode required.' });
     } else if (pendingPiece == null) {
-      els.fabWorkflowTitle.textContent = 'Fabrication — Select Piece';
+      els.fabWorkflowTitle.textContent = ft('fk.step.selectPiece', { fallback: 'Fabrication — Select Piece' });
       if (els.fabWorkflowSub)
-        els.fabWorkflowSub.textContent = `Tank ${pendingTank} selected. Choose a piece to continue.`;
+        els.fabWorkflowSub.textContent = ft('fk.step.subPiece', {
+          tank: pendingTank,
+          fallback: `Tank ${pendingTank} selected. Choose a piece to continue.`,
+        });
     } else if (!confirmed) {
-      els.fabWorkflowTitle.textContent = 'Fabrication — Select Employees';
+      els.fabWorkflowTitle.textContent = ft('fk.step.selectEmployees', { fallback: 'Fabrication — Select Employees' });
       if (els.fabWorkflowSub)
-        els.fabWorkflowSub.textContent = `Tank ${pendingTank} · Piece ${pendingPiece}: add employees, then Confirm. Labor starts only on START.`;
+        els.fabWorkflowSub.textContent = ft('fk.step.subEmployees', {
+          tank: pendingTank,
+          piece: pendingPiece,
+          fallback: `Tank ${pendingTank} · Piece ${pendingPiece}: add employees, then Confirm. Labor starts only on START.`,
+        });
     } else {
-      els.fabWorkflowTitle.textContent = 'Fabrication — Production';
+      els.fabWorkflowTitle.textContent = ft('fk.step.production', { fallback: 'Fabrication — Production' });
       if (els.fabWorkflowSub)
-        els.fabWorkflowSub.textContent =
-          'Press START on the card to begin production and labor. Use card controls for Lunch, Downtime, QA/QC, and Complete.';
+        els.fabWorkflowSub.textContent = ft('fk.step.subProduction', {
+          fallback:
+            'Press START on the card to begin production and labor. Use card controls for Lunch, Downtime, QA/QC, and Complete.',
+        });
     }
+  }
+  if (window.FactoryI18n && typeof window.FactoryI18n.applyDom === 'function') {
+    window.FactoryI18n.applyDom(document.getElementById('fabSimplifiedRoot') || document);
   }
 }
 
@@ -3433,10 +3541,18 @@ if (domeEls.ctaBtn) {
   });
 }
 window.addEventListener('factory-lang-change', () => {
+  if (window.FactoryI18n && typeof window.FactoryI18n.applyDom === 'function') {
+    window.FactoryI18n.applyDom();
+  }
   renderDomeInstallPanel();
   renderDomeInstallCta();
   renderDomePick();
-  if (domeInstallMode) renderUi();
+  if (fabSimplified) renderFabSimplifiedUi();
+  else if (domeInstallMode) renderUi();
+  else renderUi();
+  const a = document.activeElement;
+  if (a && a.id === 'factoryLangSelect') a.blur();
+  focusScanInput();
 });
 
 async function handleScan(raw) {

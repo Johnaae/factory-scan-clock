@@ -2545,6 +2545,16 @@ function createPhase1ProductionLogic(deps) {
     if (session && session.tank_id != null && machine && machine.id != null) {
       await closeSimplifiedWorkersForTankOnMachine(session.tank_id, machine.id, session.team_id, ts, 'tank_complete');
     }
+    // Also clear any stale confirmed-but-not-started workers on this tank (any machine).
+    if (session && session.tank_id != null) {
+      await fabCompat.optionalQuery(
+        pool,
+        `UPDATE fab_tank_workers
+         SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
+         WHERE tank_id = $2 AND left_at IS NULL`,
+        [ts, session.tank_id]
+      );
+    }
     const tankRes = await pool.query(
       `SELECT id, status, requires_test, fab_completed_at, assembly_completed_at, assembly_restored_at
        FROM tanks WHERE id = $1`,
@@ -2553,6 +2563,39 @@ function createPhase1ProductionLogic(deps) {
     const tankRow = tankRes.rows[0] || null;
     const priorStatus = normalizeTankStatus(tankRow && tankRow.status);
     const fromRework = priorStatus === 'rework_required';
+    // Idempotent Tank Complete: if FAB was already released and this is not rework,
+    // return success without regressing Assembly/Testing state.
+    if (
+      tankRow &&
+      !fromRework &&
+      (tankRow.fab_completed_at ||
+        priorStatus === 'ready_for_assembly' ||
+        priorStatus === 'assembly_in_progress' ||
+        priorStatus === 'ready_for_testing' ||
+        priorStatus === 'testing_in_progress' ||
+        priorStatus === 'ready_for_dome_install' ||
+        priorStatus === 'dome_installed' ||
+        priorStatus === 'archived')
+    ) {
+      await setMachineActiveTank(machine.id, null);
+      return {
+        ok: true,
+        body: {
+          ok: true,
+          action: 'tank_complete',
+          tank_complete: true,
+          fab_complete: true,
+          already_complete: true,
+          ready_for_assembly: priorStatus === 'ready_for_assembly' || priorStatus === 'assembly_in_progress',
+          session: null,
+          tank_number: session.tank_number || tankRow.tank_number || null,
+          confirmation_line: `Tank ${session.tank_number || tankRow.tank_number || ''} already released from FAB.`,
+          message: 'Tank already completed FAB. No changes made.',
+          team_name: session.team_name || null,
+          confirmed_by_employee_name: opts.confirmedByEmployeeName || null,
+        },
+      };
+    }
     const requiresTest =
       tankRow &&
       (tankRow.requires_test === true ||
@@ -2663,6 +2706,8 @@ function createPhase1ProductionLogic(deps) {
     }
 
     // First FAB complete (or non-RT rework edge) → Assembly handoff.
+    // Only rewrite tanks still in FAB statuses so repeated Tank Complete cannot
+    // wipe Assembly / Testing progress.
     await pool.query(
       `UPDATE tanks
        SET status = 'ready_for_assembly',
@@ -2680,7 +2725,8 @@ function createPhase1ProductionLogic(deps) {
            wip_phase_name = NULL,
            wip_machine_id = NULL,
            updated_at = $1::timestamptz
-       WHERE id = $2`,
+       WHERE id = $2
+         AND LOWER(TRIM(COALESCE(status, ''))) IN ('active', 'paused', 'waiting', 'rework_required', '')`,
       [ts, session.tank_id]
     );
     await setMachineActiveTank(machine.id, null);

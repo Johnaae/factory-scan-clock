@@ -6247,18 +6247,19 @@ async function handleWindingScanAction(machine, body) {
       if (!focusedSession) {
         // Tank Complete after all pieces are done (no open session).
         if (ph.code === 'TANK_COMPLETE' || ph.code === 'PART_COMPLETE') {
-          const tankId =
-            machine.active_tank_id != null
-              ? Number(machine.active_tank_id)
-              : pending.tank
-                ? null
-                : null;
+          // Prefer the operator-selected tank (pending / body) over machine.active_tank_id.
+          // Otherwise a leftover active_tank_id from another card can block Ready-for-Tank-Complete.
           let tankRow = null;
-          if (tankId) {
-            const r = await pool.query(`SELECT * FROM tanks WHERE id = $1`, [tankId]);
-            tankRow = r.rows[0] || null;
-          } else if (pending.tank) {
+          if (pending.tank) {
             tankRow = await validateTankExists(pending.tank);
+          } else if (body.tank_id != null && Number.isFinite(Number(body.tank_id))) {
+            const r = await pool.query(`SELECT * FROM tanks WHERE id = $1`, [Number(body.tank_id)]);
+            tankRow = r.rows[0] || null;
+          } else if (machine.active_tank_id != null) {
+            const r = await pool.query(`SELECT * FROM tanks WHERE id = $1`, [
+              Number(machine.active_tank_id),
+            ]);
+            tankRow = r.rows[0] || null;
           }
           if (!tankRow) {
             return {

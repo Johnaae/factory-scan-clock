@@ -133,7 +133,7 @@
   function mountSelector(containerId) {
     const el = document.getElementById(containerId);
     if (!el) return;
-    el.innerHTML = `<label class="lang-select-label"><span data-i18n="lang.english">Language</span>
+    el.innerHTML = `<label class="lang-select-label"><span>Language</span>
       <select id="factoryLangSelect" aria-label="Language">
         <option value="en">${t('lang.english')}</option>
         <option value="es">${t('lang.spanish')}</option>
