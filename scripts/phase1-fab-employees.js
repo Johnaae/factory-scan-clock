@@ -1218,9 +1218,15 @@ function createFabEmployees(pool, deps = {}) {
       let session = null;
       if (typeof getOpenSessionsForMachine === 'function') {
         const open = await getOpenSessionsForMachine(mid);
-        const row = open.find(
+        const matches = open.filter(
           (s) => Number(s.tank_id) === tankId && Number(s.piece_number || 1) === pieceNumber
         );
+        // Prefer the parent FAB_PRODUCTION session over a parallel DOME_INSTALL recorder so
+        // live production/labor clocks do not reset during Dome Install.
+        const row =
+          matches.find((s) => String(s.activity_code || '').toUpperCase() !== 'DOME_INSTALL') ||
+          matches[0] ||
+          null;
         session = row && typeof mapSession === 'function' ? await mapSession(row) : row || null;
       }
       const labor = await computeOpenCardLaborMs(tankId, pieceNumber, mid, session);

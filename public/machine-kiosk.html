@@ -407,7 +407,7 @@
         background: linear-gradient(180deg, #f0fdf4 0%, #fff 56px);
         box-shadow: 0 8px 22px rgba(22, 163, 74, 0.12);
       }
-      .fab-prod-card.is-not-started, .fab-prod-card.is-ready {
+      .fab-prod-card.is-not-started, .fab-prod-card.is-ready, .fab-prod-card.is-ready-complete {
         border-color: #93c5fd;
         background: linear-gradient(180deg, #eff6ff 0%, #fff 56px);
       }
@@ -487,6 +487,16 @@
         background: #15803d; border-color: #15803d; color: #fff;
         font-size: 1.1rem !important; min-height: 60px !important;
         box-shadow: 0 4px 12px rgba(21, 128, 61, 0.28);
+      }
+      .btn-touch--piece-complete {
+        min-height: 58px;
+        font-size: 0.98rem;
+      }
+      .btn-touch--tank-complete-fallback {
+        grid-column: 1 / -1;
+        min-height: 60px;
+        font-size: 1.05rem;
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.18);
       }
       .btn-touch--employee-out { background: #fff7ed; border-color: #fdba74; color: #9a3412; }
       .btn-touch--bulkhead { background: #0f766e; border-color: #0f766e; color: #fff; }
@@ -800,9 +810,19 @@
         </div>
       </div>
     </div>
+    <div id="tankCompletePromptModal" class="modal-note" role="dialog" aria-modal="true" aria-labelledby="tankCompletePromptTitle" hidden>
+      <div class="modal-note-card">
+        <h3 id="tankCompletePromptTitle" data-i18n="fk.tankCompletePrompt.title">Tank Complete</h3>
+        <p id="tankCompletePromptText" class="dome-pick-confirm" style="margin:0"></p>
+        <div class="dome-modal-actions">
+          <button type="button" class="btn-secondary" id="btnTankCompleteNotNow" data-i18n="fk.tankCompletePrompt.notNow">Not Now</button>
+          <button type="button" class="btn-primary" id="btnTankCompleteConfirm" data-i18n="fk.tankCompletePrompt.confirm">Complete Tank</button>
+        </div>
+      </div>
+    </div>
     <script src="/i18n.js"></script>
     <script src="/dome-i18n.js?v=25"></script>
-    <script src="/fab-kiosk-i18n.js?v=2"></script>
-    <script src="/machine-kiosk.js?v=32"></script>
+    <script src="/fab-kiosk-i18n.js?v=4"></script>
+    <script src="/machine-kiosk.js?v=35"></script>
   </body>
 </html>

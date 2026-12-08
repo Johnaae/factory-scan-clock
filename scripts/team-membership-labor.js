@@ -494,6 +494,7 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
     for (const row of sessions) {
       const code = String(row.activity_code || '').trim().toUpperCase();
       if (typeof isProductionPhaseCode === 'function' && !isProductionPhaseCode(code)) continue;
+      if (code === 'DOME_INSTALL' && sessionWorkflowKind(row) === FAB_WORKFLOW.SIMPLIFIED) continue;
 
       const pauses = context.pausesMap.get(Number(row.id)) || [];
       const downtimes = canon.filterDowntimesForSession(row, context.downtimesByTank.get(Number(row.tank_id)));
@@ -705,6 +706,11 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
 
       const pieceKey = Number(row.piece_number) || 1;
       const kind = sessionWorkflowKind(row);
+      // Simplified FAB keeps FAB_PRODUCTION open during Dome Install. The DOME_INSTALL row is a
+      // parallel recorder — exclude it from running/labor totals to avoid double-counting.
+      if (code === 'DOME_INSTALL' && kind === FAB_WORKFLOW.SIMPLIFIED) {
+        continue;
+      }
       const otherKind = kind === FAB_WORKFLOW.PHASE ? FAB_WORKFLOW.SIMPLIFIED : FAB_WORKFLOW.PHASE;
       let overlapRemovedMs = 0;
 

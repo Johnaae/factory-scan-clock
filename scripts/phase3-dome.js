@@ -2351,7 +2351,13 @@ function createPhase3Dome(pool, helpers = {}) {
       const cardWorkers = simplified
         ? await loadCardWorkersForInstall(client, tank.id, machine.id, pieceNumber, body.employee_ids || [])
         : [];
-      await finalizeOpenFabSessionsOnMachine(client, machine.id, openSessions, ts, pieceNumber);
+      // Simplified FAB: keep FAB_PRODUCTION + open workers intact. A unique open-session index
+      // (tank_id, piece_number) forbids a second open machine_sessions row, so Simplified Dome
+      // Install is tracked on dome_installations only until finish (then a finished DOME_INSTALL
+      // session is written for Tank Report). Phase-Based still finalizes the prior phase first.
+      if (!simplified) {
+        await finalizeOpenFabSessionsOnMachine(client, machine.id, openSessions, ts, pieceNumber);
+      }
       const { rows: pieceRows } = await client.query(
         `SELECT id FROM tank_pieces WHERE tank_id = $1 AND piece_number = $2`,
         [tank.id, pieceNumber]
@@ -2360,40 +2366,28 @@ function createPhase3Dome(pool, helpers = {}) {
         return errResult(409, 'need_piece', `Piece ${pieceNumber} is not configured on Tank ${tank.tank_number}.`);
       }
       const pieceId = Number(pieceRows[0].id);
-      const sessionId = await insertInstallSession(client, {
-        machineId: machine.id,
-        teamId: assignment.team_id,
-        tankId: tank.id,
-        pieceNumber,
-        pieceId,
-        domeNumber: dome.dome_number,
-        ts,
-      });
-      if (simplified && cardWorkers.length && (await fabCompat.fabWorkersTableExists(client))) {
-        await fabCompat.optionalQuery(
-          client,
-          `UPDATE fab_tank_workers
-           SET left_at = GREATEST(assigned_at, $1::timestamptz), status = 'left', updated_at = NOW()
-           WHERE tank_id = $2 AND machine_id = $3 AND piece_number = $4 AND left_at IS NULL`,
-          [ts, tank.id, machine.id, pieceNumber]
-        );
-        for (const w of cardWorkers) {
-          await fabCompat.optionalQuery(
-            client,
-            `INSERT INTO fab_tank_workers
-               (tank_id, machine_id, piece_number, employee_id, status, assigned_at, session_id, assigned_by, hourly_rate)
-             VALUES ($1, $2, $3, $4, 'assigned', $5::timestamptz, $6, 'dome_install', $7)`,
-            [
-              Number(tank.id),
-              Number(machine.id),
-              pieceNumber,
-              Number(w.employee_id),
-              ts,
-              sessionId,
-              Math.round((Number(w.hourly_rate) || 0) * 100) / 100,
-            ]
-          );
-        }
+      const parentFab = simplified
+        ? openSessions.find(
+            (s) =>
+              Number(s.machine_id) === Number(machine.id) &&
+              Number(s.piece_number || 1) === pieceNumber &&
+              String(s.activity_code || '').toUpperCase() !== 'DOME_INSTALL'
+          )
+        : null;
+      let sessionId = null;
+      if (!simplified) {
+        sessionId = await insertInstallSession(client, {
+          machineId: machine.id,
+          teamId: assignment.team_id,
+          tankId: tank.id,
+          pieceNumber,
+          pieceId,
+          domeNumber: dome.dome_number,
+          ts,
+        });
+      } else {
+        // Point installation at the parent FAB session for kiosk context — never close it on finish.
+        sessionId = parentFab ? Number(parentFab.id) : null;
       }
       const { rows: ins } = await client.query(
         `INSERT INTO dome_installations
@@ -2404,7 +2398,9 @@ function createPhase3Dome(pool, helpers = {}) {
         [dome.id, tank.id, tank.tank_number, pieceNumber, pieceId, machine.id, assignment.team_id, sessionId, ts]
       );
       const installationId = Number(ins[0].id);
-      await linkSession(client, installationId, sessionId);
+      if (sessionId && !simplified) {
+        await linkSession(client, installationId, sessionId);
+      }
       await client.query(`UPDATE domes SET inventory_status = 'reserved', updated_at = $2::timestamptz WHERE id = $1`, [dome.id, ts]);
       await logEvent(
         client,
@@ -2424,15 +2420,20 @@ function createPhase3Dome(pool, helpers = {}) {
         dome: mapDome(dome),
         simplified,
         card_workers: cardWorkers,
+        parent_fab_preserved: Boolean(simplified),
         message: `Dome Install started — Dome ${dome.dome_number} on Tank ${tank.tank_number} Piece ${pieceNumber}.`,
       });
     });
     if (result.ok) {
-      await phase1.snapshotSessionTeamMembers(
-        result.body.session_id,
-        assignment.team_id,
-        result.body.simplified ? { workers: result.body.card_workers || [] } : {}
-      );
+      // Snapshot install participants for audit. Simplified may point session_id at parent FAB —
+      // only snapshot onto a dedicated DOME session (phase path).
+      if (result.body.session_id && !result.body.simplified) {
+        await phase1.snapshotSessionTeamMembers(
+          result.body.session_id,
+          assignment.team_id,
+          result.body.simplified ? { workers: result.body.card_workers || [] } : {}
+        );
+      }
       delete result.body.simplified;
       delete result.body.card_workers;
       await phase1.setMachineActiveTank(machine.id, result.body.tank_id);
@@ -2495,7 +2496,7 @@ function createPhase3Dome(pool, helpers = {}) {
     return { inst };
   }
 
-  async function finishInstall(machine, body) {
+  async function finishInstallTx(machine, body) {
     if (!(await isReady())) return notReady();
     const installationId = Number(body.installation_id);
     if (!Number.isInteger(installationId) || installationId <= 0) return errResult(400, 'validation', 'Select a Dome Install.');
@@ -2504,19 +2505,61 @@ function createPhase3Dome(pool, helpers = {}) {
       if (error) return error;
       const dome = await lockDome(client, inst.dome_id);
       const ts = nowIso();
-      const endTs = await closeInstallSession(client, inst.current_session_id, ts);
-      await closeInstallFabWorkers(
-        client,
-        inst.tank_id,
-        machine.id,
-        inst.piece_number,
-        inst.team_id,
-        endTs,
-        'dome_install_finish'
-      );
+      const simplified = await isSimplifiedInstallContext(client, machine, inst.team_id, null);
+      let endTs = ts;
+      let reportSessionId = null;
+      if (simplified) {
+        // Do not close parent FAB_PRODUCTION. Write a finished DOME_INSTALL session for Tank Report
+        // (not open — avoids unique open tank/piece index conflict).
+        const startTs = inst.started_at || ts;
+        const { rows: pieceRows } = await client.query(
+          `SELECT id FROM tank_pieces WHERE tank_id = $1 AND piece_number = $2`,
+          [inst.tank_id, Number(inst.piece_number) || 1]
+        );
+        const pieceId = pieceRows[0] ? Number(pieceRows[0].id) : null;
+        const { rows: hist } = await client.query(
+          `INSERT INTO machine_sessions
+             (machine_id, team_id, tank_id, activity_code, activity_name, status, started_at, finished_at,
+              created_at, updated_at, piece_number, piece_id, notes)
+           VALUES ($1, $2, $3, $4, $5, 'finished', $6::timestamptz, $7::timestamptz, $7::timestamptz, $7::timestamptz,
+                   $8, $9, $10)
+           RETURNING id`,
+          [
+            machine.id,
+            inst.team_id,
+            inst.tank_id,
+            DOME_INSTALL_PHASE.code,
+            DOME_INSTALL_PHASE.label,
+            startTs,
+            ts,
+            Number(inst.piece_number) || 1,
+            pieceId,
+            `Dome ${dome.dome_number}`,
+          ]
+        );
+        reportSessionId = hist[0] ? Number(hist[0].id) : null;
+        if (reportSessionId) {
+          await linkSession(client, inst.id, reportSessionId);
+        }
+        endTs = ts;
+      } else {
+        endTs = await closeInstallSession(client, inst.current_session_id, ts);
+        await closeInstallFabWorkers(
+          client,
+          inst.tank_id,
+          machine.id,
+          inst.piece_number,
+          inst.team_id,
+          endTs,
+          'dome_install_finish'
+        );
+      }
       await client.query(
-        `UPDATE dome_installations SET status = 'installed', finished_at = $2::timestamptz, updated_at = $2::timestamptz WHERE id = $1`,
-        [inst.id, ts]
+        `UPDATE dome_installations
+         SET status = 'installed', finished_at = $2::timestamptz, updated_at = $2::timestamptz,
+             current_session_id = COALESCE($3::bigint, current_session_id)
+         WHERE id = $1`,
+        [inst.id, ts, reportSessionId]
       );
       await client.query(
         `UPDATE domes SET inventory_status = 'installed', installed_at = $2::timestamptz, installed_tank_id = $3,
@@ -2566,13 +2609,60 @@ function createPhase3Dome(pool, helpers = {}) {
         dome_number: dome.dome_number,
         tank_status: nextTankStatus,
         fab_dome_install: fabPath,
-        // FAB path: keep kiosk on this tank so Change Phase can continue without rescanning.
+        fab_simplified: Boolean(simplified),
+        // FAB path: keep kiosk on this tank so work can continue without rescanning.
         keep_kiosk_tank: fabPath,
-        message: fabPath
-          ? `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}. Select another Piece or Change Phase when ready.`
-          : `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}.`,
+        message: simplified
+          ? `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}. Production continues on this card.`
+          : fabPath
+            ? `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}. Select another Piece or Change Phase when ready.`
+            : `Dome ${dome.dome_number} installed on Tank ${inst.tank_number} Piece ${Number(inst.piece_number)}.`,
+        _snapshot_session_id: reportSessionId,
+        _snapshot_team_id: inst.team_id != null ? Number(inst.team_id) : null,
+        _snapshot_tank_id: inst.tank_id != null ? Number(inst.tank_id) : null,
+        _snapshot_piece: Number(inst.piece_number) || 1,
+        _snapshot_machine_id: Number(machine.id),
+        _simplified_finish: Boolean(simplified),
       });
     });
+  }
+
+  // After commit: snapshot install crew onto the finished DOME_INSTALL report session (pool-visible).
+  async function finishInstall(machine, body) {
+    const result = await finishInstallTx(machine, body);
+    if (
+      result &&
+      result.ok &&
+      result.body &&
+      result.body._simplified_finish &&
+      result.body._snapshot_session_id &&
+      phase1 &&
+      typeof phase1.snapshotSessionTeamMembers === 'function'
+    ) {
+      try {
+        const crew = await loadCardWorkersForInstall(
+          pool,
+          result.body._snapshot_tank_id,
+          result.body._snapshot_machine_id,
+          result.body._snapshot_piece,
+          []
+        );
+        await phase1.snapshotSessionTeamMembers(result.body._snapshot_session_id, result.body._snapshot_team_id, {
+          workers: crew,
+        });
+      } catch (err) {
+        console.warn('[finishInstall] post-commit STM snapshot failed:', err.message);
+      }
+    }
+    if (result && result.body) {
+      delete result.body._snapshot_session_id;
+      delete result.body._snapshot_team_id;
+      delete result.body._snapshot_tank_id;
+      delete result.body._snapshot_piece;
+      delete result.body._snapshot_machine_id;
+      delete result.body._simplified_finish;
+    }
+    return result;
   }
 
   async function cancelInstall(machine, body) {
@@ -2591,19 +2681,24 @@ function createPhase3Dome(pool, helpers = {}) {
       );
       const curStatus = curTank[0] ? curTank[0].status : null;
       const fabPath = Boolean(curTank[0]) && !isDomeTankStatus(curStatus) && normalizeTankStatusKey(curStatus) !== 'dome_installed';
-      const endTs = await closeInstallSession(client, inst.current_session_id, ts);
-      await closeInstallFabWorkers(
-        client,
-        inst.tank_id,
-        machine.id,
-        inst.piece_number,
-        inst.team_id,
-        endTs,
-        'dome_install_cancel'
-      );
+      const simplified = await isSimplifiedInstallContext(client, machine, inst.team_id, null);
+      if (simplified) {
+        // Parent FAB_PRODUCTION may be stored on current_session_id — never close it on cancel.
+      } else {
+        const endTs = await closeInstallSession(client, inst.current_session_id, ts);
+        await closeInstallFabWorkers(
+          client,
+          inst.tank_id,
+          machine.id,
+          inst.piece_number,
+          inst.team_id,
+          endTs,
+          'dome_install_cancel'
+        );
+      }
       await client.query(
         `UPDATE dome_installations SET status = 'cancelled', cancelled_at = $2::timestamptz, cancel_reason = $3,
-                updated_at = $2::timestamptz WHERE id = $1`,
+                updated_at = $2::timestamptz, current_session_id = NULL WHERE id = $1`,
         [inst.id, ts, reason]
       );
       await client.query(

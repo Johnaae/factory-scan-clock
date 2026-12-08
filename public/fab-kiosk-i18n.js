@@ -33,7 +33,8 @@
     'fk.step.subTank': 'Scan or enter a tank number. No team barcode required.',
     'fk.step.subPiece': 'Tank {tank} selected. Choose a piece to continue.',
     'fk.step.subEmployees': 'Tank {tank} · Piece {piece}: add employees, then Confirm. Labor starts only on START.',
-    'fk.step.subProduction': 'Press START on the card to begin production and labor. Use card controls for Lunch, Downtime, QA/QC, and Complete.',
+    'fk.step.subProduction': 'Press START on the card to begin production and labor. Use card controls for Lunch, Downtime, QA/QC, and Piece Complete.',
+    'fk.msg.pieceCompleted': 'Piece {n} completed successfully.',
     'fk.btn.start': 'START',
     'fk.btn.lunch': 'Lunch',
     'fk.btn.downtime': 'Downtime',
@@ -79,6 +80,11 @@
     'fk.empOut.loading': 'Loading…',
     'fk.notes.title': 'Notes',
     'fk.notes.correction': 'Correction Notes',
+    'fk.tankCompletePrompt.title': 'Tank Complete',
+    'fk.tankCompletePrompt.message':
+      'All {done} of {total} pieces for Tank {tank} are completed. Would you like to complete this tank and send it to the next department?',
+    'fk.tankCompletePrompt.notNow': 'Not Now',
+    'fk.tankCompletePrompt.confirm': 'Complete Tank',
   };
 
   const ES = {
@@ -109,7 +115,8 @@
     'fk.step.subTank': 'Escanee o escriba el número de tanque. No se requiere código de equipo.',
     'fk.step.subPiece': 'Tanque {tank} seleccionado. Elija una pieza para continuar.',
     'fk.step.subEmployees': 'Tanque {tank} · Pieza {piece}: agregue empleados y Confirme. La mano de obra inicia solo con INICIAR.',
-    'fk.step.subProduction': 'Presione INICIAR en la tarjeta para comenzar producción y mano de obra. Use los controles para Almuerzo, Tiempo muerto, QA/QC y Completar.',
+    'fk.step.subProduction': 'Presione INICIAR en la tarjeta para comenzar producción y mano de obra. Use los controles para Almuerzo, Tiempo muerto, QA/QC y Pieza Completa.',
+    'fk.msg.pieceCompleted': 'Pieza {n} completada correctamente.',
     'fk.btn.start': 'INICIAR',
     'fk.btn.lunch': 'Almuerzo',
     'fk.btn.downtime': 'Tiempo muerto',
@@ -155,6 +162,11 @@
     'fk.empOut.loading': 'Cargando…',
     'fk.notes.title': 'Notas',
     'fk.notes.correction': 'Notas de Corrección',
+    'fk.tankCompletePrompt.title': 'Tanque Completo',
+    'fk.tankCompletePrompt.message':
+      'Las {done} de {total} piezas del Tanque {tank} están completas. ¿Desea completar este tanque y enviarlo al siguiente departamento?',
+    'fk.tankCompletePrompt.notNow': 'Ahora No',
+    'fk.tankCompletePrompt.confirm': 'Completar Tanque',
   };
 
   const SERVER_ES = [
@@ -178,6 +190,14 @@
     [
       /^Piece (\d+) complete — all pieces done\. Scan Tank Complete to release to Assembly\.$/,
       (m) => `Pieza ${m[1]} completa — todas las piezas listas. Escanee Tanque Completo para liberar a Ensamble.`,
+    ],
+    [
+      /^Piece (\d+) completed successfully\.$/,
+      (m) => `Pieza ${m[1]} completada correctamente.`,
+    ],
+    [
+      /^Piece complete\. Continue with Piece (\d+), then scan a phase\.$/,
+      (m) => `Pieza completa. Continúe con la Pieza ${m[1]} y luego escanee una fase.`,
     ],
     [/^Tank has completed FAB and is not assigned for rework\.$/, () => 'El tanque ya completó FAB y no está asignado a retrabajo.'],
     [/^Tank is completed\. Restore before use\.$/, () => 'El tanque está completado. Restáurelo antes de usarlo.'],

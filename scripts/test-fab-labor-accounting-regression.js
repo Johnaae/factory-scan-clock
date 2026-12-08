@@ -975,19 +975,27 @@ async function main() {
       dome_id: Number(domeRow.id),
     });
     const diId = diStart.data && diStart.data.installation_id;
-    const diSessId = diStart.data && diStart.data.session_id;
     if (diId) created.installations.push(Number(diId));
-    if (diSessId) created.sessions.push(Number(diSessId));
-    const diStm = diSessId
-      ? (await pool.query(`SELECT employee_id FROM session_team_members WHERE session_id = $1`, [diSessId])).rows
-      : [];
     const diFin = await K.json(`/api/kiosk/winding/action?machine=${slug}`, 'POST', {
       action: 'dome_install_finish',
       installation_id: diId,
     });
+    const diReportSess = (
+      await pool.query(
+        `SELECT ms.id FROM machine_sessions ms
+         JOIN dome_installation_sessions dis ON dis.machine_session_id = ms.id
+         WHERE dis.installation_id = $1 AND ms.activity_code = 'DOME_INSTALL' AND ms.status = 'finished'`,
+        [diId]
+      )
+    ).rows[0];
+    if (diReportSess) created.sessions.push(Number(diReportSess.id));
+    const diStm = diReportSess
+      ? (await pool.query(`SELECT employee_id FROM session_team_members WHERE session_id = $1`, [diReportSess.id]))
+          .rows
+      : [];
     const t12OpenAfterDi = (
       await pool.query(
-        `SELECT id FROM fab_tank_workers WHERE tank_id = $1 AND machine_id = $2 AND left_at IS NULL`,
+        `SELECT id, employee_id FROM fab_tank_workers WHERE tank_id = $1 AND machine_id = $2 AND left_at IS NULL`,
         [T12.id, mSimp.id]
       )
     ).rows;
@@ -997,16 +1005,36 @@ async function main() {
         [T13.id, mSimp.id]
       )
     ).rows;
+    const t12ParentSessStill = (
+      await pool.query(
+        `SELECT id, status, activity_code FROM machine_sessions
+         WHERE tank_id = $1 AND machine_id = $2 AND status IN ('running', 'stopped')
+           AND UPPER(TRIM(COALESCE(activity_code, ''))) <> 'DOME_INSTALL'`,
+        [T12.id, mSimp.id]
+      )
+    ).rows;
     check(
       diStart.status === 200 &&
+        diFin.status === 200 &&
+        Boolean(diReportSess) &&
         diStm.length === 1 &&
         Number(diStm[0].employee_id) === Number(emp9.id) &&
-        diFin.status === 200 &&
-        t12OpenAfterDi.length === 0 &&
+        t12OpenAfterDi.length === 1 &&
+        Number(t12OpenAfterDi[0].employee_id) === Number(emp9.id) &&
+        t12ParentSessStill.length >= 1 &&
         t13OpenStill.length === 1 &&
         Number(t13OpenStill[0].employee_id) === Number(emp10.id),
-      'DOME_INSTALL: snapshots ONLY E9, finish closes T12 workers while T13 (E10) stays active',
-      { diStart: diStart.data, diStm, t12OpenAfterDi, t13OpenStill }
+      'DOME_INSTALL: finished report session snapshots ONLY E9; preserves T12 parent session+workers; T13 (E10) stays active',
+      {
+        diStartOk: diStart.status,
+        diFinOk: diFin.status,
+        diFinMsg: diFin.data && diFin.data.message,
+        diReportSess,
+        diStm,
+        t12OpenAfterDi,
+        t12ParentSessStill,
+        t13OpenStill,
+      }
     );
 
     // Complete Piece 1 & Piece 2 on 2-piece T13, then run Tank Complete on T13 — T9 (E7) MUST stay open!

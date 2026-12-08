@@ -861,6 +861,11 @@ function resolveSessionWorkerWindows(sessionRow, context, opts = {}) {
   const out = [];
 
   if (kind === FAB_WORKFLOW.SIMPLIFIED) {
+    // Parallel DOME_INSTALL recorder sessions must not pull continuous FAB card workers —
+    // parent FAB_PRODUCTION already carries labor. Install STM snapshot is audit-only.
+    if (String(sessionRow.activity_code || '').trim().toUpperCase() === 'DOME_INSTALL') {
+      return [];
+    }
     const cardKey = `${Number(sessionRow.tank_id)}:${Number(sessionRow.machine_id)}:${pieceNum}`;
     const cardWorkers = context.fabWorkersByCard.get(cardKey) || [];
     // Filter out unstarted End-Shift carry-over staging rows (they represent next-shift staging, not active labor).

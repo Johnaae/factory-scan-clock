@@ -4,6 +4,7 @@ const {
   createFabWorkflowCompat,
   isInternalFabTeamBarcode,
   sessionWorkflowKind,
+  FAB_WORKFLOW,
   FAB_WORKFLOW_LABEL,
 } = require('./fab-workflow-compat');
 const canon = require('./canonical-fab-labor');
@@ -649,7 +650,11 @@ function createPhase1ProductionLogic(deps) {
         total_duration_display: dur,
         summary_line: summaryLine,
         session_count: phaseSessions.length,
-        counts_toward_tank_total: isTankTotalRunningPhaseCode(p.code),
+        // When Simplified FAB_PRODUCTION already covers continuous wall time, a parallel
+        // DOME_INSTALL recorder must not double-count tank total running hours.
+        counts_toward_tank_total:
+          isTankTotalRunningPhaseCode(p.code) &&
+          !(p.code === 'DOME_INSTALL' && hasFabProductionSessions),
         completed_at: status === 'completed' && completedAt != null ? new Date(completedAt).toISOString() : null,
         notes: noteParts.length ? noteParts.join(' · ') : null,
       };
@@ -1023,7 +1028,8 @@ function createPhase1ProductionLogic(deps) {
          AND ms.tank_id = $2
          AND COALESCE(ms.piece_number, 1) = $3
          AND ms.status IN ('running', 'stopped')
-       ORDER BY ms.started_at DESC, ms.id DESC
+       ORDER BY CASE WHEN UPPER(TRIM(COALESCE(ms.activity_code, ''))) = 'DOME_INSTALL' THEN 1 ELSE 0 END,
+                ms.started_at DESC, ms.id DESC
        LIMIT 1`,
       [mid, tid, pieceNum]
     );
@@ -2154,6 +2160,8 @@ function createPhase1ProductionLogic(deps) {
         action: 'piece_complete',
         piece_number: pieceNum,
         pieces,
+        piece_count: pieceCount,
+        completed_pieces: progress.completed_pieces,
         tank_complete: false,
         all_pieces_complete: allPiecesComplete,
         next_piece: nextPiece ? nextPiece.piece_number : null,
@@ -5045,6 +5053,13 @@ function createPhase1ProductionLogic(deps) {
     const rawMemberHours = new Map();
     for (const sessionRow of sessionRows) {
       if (!isProductionPhaseCode(sessionRow.activity_code)) continue;
+      // Simplified parallel DOME_INSTALL recorder — labor stays on FAB_PRODUCTION.
+      if (
+        String(sessionRow.activity_code || '').trim().toUpperCase() === 'DOME_INSTALL' &&
+        sessionWorkflowKind(sessionRow) === FAB_WORKFLOW.SIMPLIFIED
+      ) {
+        continue;
+      }
       const elapsedMs = sessionElapsedMs(sessionRow);
       if (elapsedMs <= 0) continue;
       let members = [];

@@ -118,6 +118,11 @@ const els = {
   restorePieceText: document.getElementById('restorePieceText'),
   btnCancelRestorePiece: document.getElementById('btnCancelRestorePiece'),
   btnConfirmRestorePiece: document.getElementById('btnConfirmRestorePiece'),
+  tankCompletePromptModal: document.getElementById('tankCompletePromptModal'),
+  tankCompletePromptTitle: document.getElementById('tankCompletePromptTitle'),
+  tankCompletePromptText: document.getElementById('tankCompletePromptText'),
+  btnTankCompleteNotNow: document.getElementById('btnTankCompleteNotNow'),
+  btnTankCompleteConfirm: document.getElementById('btnTankCompleteConfirm'),
 };
 
 let config = null;
@@ -136,6 +141,9 @@ let latestFailureNote = null;
 let pendingConfirmer = null;
 let employeeOutPick = null;
 let employeeOutSubmitting = false;
+/** Simplified FAB: prompt after final Piece Complete (tank_id, tank_number, piece_number, piece_count). */
+let tankCompletePrompt = null;
+let tankCompletePromptSubmitting = false;
 let changePhasePick = null;
 let changePhaseContext = null;
 let changePhaseSubmitting = false;
@@ -355,6 +363,107 @@ function warn(msg) {
 
 function confirmerPayload() {
   return pendingConfirmer ? { confirmer: pendingConfirmer } : {};
+}
+
+function closeTankCompletePrompt() {
+  tankCompletePrompt = null;
+  tankCompletePromptSubmitting = false;
+  if (!els.tankCompletePromptModal) return;
+  els.tankCompletePromptModal.classList.remove('show');
+  els.tankCompletePromptModal.hidden = true;
+  if (els.btnTankCompleteConfirm) els.btnTankCompleteConfirm.disabled = false;
+}
+
+function openTankCompletePrompt(data) {
+  if (!fabSimplified || !els.tankCompletePromptModal) return;
+  const tankNumber = (data && data.tank_number) || pendingTank || '';
+  const tankId =
+    data && data.tank_id != null
+      ? Number(data.tank_id)
+      : (() => {
+          const card = (fabProductionCards || []).find(
+            (c) => String(c.tank_number || '').toUpperCase() === String(tankNumber).toUpperCase()
+          );
+          return card ? Number(card.tank_id) : null;
+        })();
+  const pieceNumber =
+    data && data.piece_number != null
+      ? Number(data.piece_number)
+      : pendingPiece != null
+        ? Number(pendingPiece)
+        : 1;
+  let total =
+    data && data.piece_count != null
+      ? Number(data.piece_count)
+      : data && Array.isArray(data.pieces)
+        ? data.pieces.length
+        : Number(pieceCount) || 0;
+  if (!total || total < 1) total = 1;
+  const done =
+    data && data.completed_pieces != null
+      ? Number(data.completed_pieces)
+      : total;
+  tankCompletePrompt = {
+    tank_id: tankId,
+    tank_number: tankNumber,
+    piece_number: pieceNumber,
+    piece_count: total,
+    completed_pieces: done,
+  };
+  if (els.tankCompletePromptTitle) {
+    els.tankCompletePromptTitle.textContent = ft('fk.tankCompletePrompt.title', {
+      fallback: 'Tank Complete',
+    });
+  }
+  if (els.tankCompletePromptText) {
+    els.tankCompletePromptText.textContent = ft('fk.tankCompletePrompt.message', {
+      done: String(done),
+      total: String(total),
+      tank: String(tankNumber || '—'),
+      fallback: `All ${done} of ${total} pieces for Tank ${tankNumber || '—'} are completed. Would you like to complete this tank and send it to the next department?`,
+    });
+  }
+  if (els.btnTankCompleteNotNow) {
+    els.btnTankCompleteNotNow.textContent = ft('fk.tankCompletePrompt.notNow', { fallback: 'Not Now' });
+  }
+  if (els.btnTankCompleteConfirm) {
+    els.btnTankCompleteConfirm.textContent = ft('fk.tankCompletePrompt.confirm', {
+      fallback: 'Complete Tank',
+    });
+    els.btnTankCompleteConfirm.disabled = false;
+  }
+  els.tankCompletePromptModal.hidden = false;
+  els.tankCompletePromptModal.classList.add('show');
+}
+
+async function confirmTankCompleteFromPrompt() {
+  if (!tankCompletePrompt || tankCompletePromptSubmitting) return;
+  tankCompletePromptSubmitting = true;
+  if (els.btnTankCompleteConfirm) els.btnTankCompleteConfirm.disabled = true;
+  const ctx = tankCompletePrompt;
+  const pending = {
+    tank: ctx.tank_number || pendingTank,
+    piece: ctx.piece_number != null ? ctx.piece_number : pendingPiece,
+  };
+  try {
+    const data = await postAction({
+      action: 'scan',
+      barcode: 'PHASE:TANK_COMPLETE',
+      pending,
+      tank_id: ctx.tank_id,
+      ...confirmerPayload(),
+    });
+    closeTankCompletePrompt();
+    if (data) await consumeScanResult(data);
+    else {
+      warn('Could not complete tank.');
+      focusScanInput();
+    }
+  } catch (err) {
+    tankCompletePromptSubmitting = false;
+    if (els.btnTankCompleteConfirm) els.btnTankCompleteConfirm.disabled = false;
+    warn((err && err.message) || 'Could not complete tank.');
+  }
 }
 
 function closeEmployeeOutModal() {
@@ -1450,24 +1559,21 @@ function renderFabProductionCard(card) {
       )}">${ft('fk.btn.correction', { fallback: 'Correction' })}</button>`
     );
     actions.push(
-      `<button type="button" class="btn-primary btn-touch" data-fab-action="piece_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
+      `<button type="button" class="btn-primary btn-touch btn-touch--piece-complete" data-fab-action="piece_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
       )}">${ft('fk.btn.pieceComplete', { fallback: 'Piece Complete' })}</button>`
     );
-    actions.push(
-      `<button type="button" class="btn-primary btn-touch" data-fab-action="tank_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
-        card.tank_number || ''
-      )}">${ft('fk.btn.tankComplete', { fallback: 'Tank Complete' })}</button>`
-    );
+    // Simplified FAB: Tank Complete is offered via the final-piece confirmation modal.
+    // Do not show a redundant Tank Complete button on active/running production cards.
     actions.push(
       `<button type="button" class="btn-secondary btn-touch" data-fab-action="end_shift" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
       )}">${ft('fk.btn.endShift', { fallback: 'End Shift' })}</button>`
     );
   } else if (readyTankComplete) {
-    // All pieces done but FAB not released — keep Tank Complete available even with no open session.
+    // Fallback: Not Now / refresh / closed browser before confirming Tank Complete.
     actions.push(
-      `<button type="button" class="btn-primary btn-touch" data-fab-action="tank_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
+      `<button type="button" class="btn-primary btn-touch btn-touch--tank-complete-fallback" data-fab-action="tank_complete" data-tank-id="${tankId}" data-piece="${piece}" data-tank-number="${escapeHtml(
         card.tank_number || ''
       )}">${ft('fk.btn.tankComplete', { fallback: 'Tank Complete' })}</button>`
     );
@@ -1563,7 +1669,7 @@ function renderFabSimplifiedUi() {
       if (els.fabWorkflowSub)
         els.fabWorkflowSub.textContent = ft('fk.step.subProduction', {
           fallback:
-            'Press START on the card to begin production and labor. Use card controls for Lunch, Downtime, QA/QC, and Complete.',
+            'Press START on the card to begin production and labor. Use card controls for Lunch, Downtime, QA/QC, and Piece Complete.',
         });
     }
   }
@@ -3057,20 +3163,48 @@ async function consumeScanResult(data) {
     if (data.pieces) pieces = data.pieces;
     if (data.tank_number) pendingTank = data.tank_number;
     session = focusedSession();
-    showFinishBanner(data.confirmation_line || `Piece ${data.piece_number || ''} complete`);
-    if (data.all_pieces_complete) {
-      pendingPiece = null;
-      warn(data.message || 'All pieces complete. Status is Ready to Complete — scan Tank Complete to release to Assembly.');
-    } else if (data.next_piece) {
-      pendingPiece = Number(data.next_piece);
-      warn(`Piece complete. Continue with Piece ${data.next_piece}, then scan a phase.`);
+    const completedPieceNum =
+      data.piece_number != null ? Number(data.piece_number) : pendingPiece != null ? Number(pendingPiece) : '';
+    const offerTankComplete = Boolean(fabSimplified && data.all_pieces_complete);
+    if (fabSimplified) {
+      // Simplified: no next-piece auto-select (another kiosk may own that piece).
+      // Return to scan + active cards; Tank Complete prompt handles the final-piece path.
+      const successMsg = ft('fk.msg.pieceCompleted', {
+        n: String(completedPieceNum || ''),
+        fallback: `Piece ${completedPieceNum || ''} completed successfully.`,
+      });
+      showFinishBanner(successMsg);
+      fabWarn(successMsg, 'success');
+      resetFabSelectionForm();
     } else {
-      pendingPiece = null;
+      showFinishBanner(data.confirmation_line || `Piece ${data.piece_number || ''} complete`);
+      if (data.all_pieces_complete) {
+        pendingPiece = null;
+        warn(
+          data.message ||
+            'All pieces complete. Status is Ready to Complete — scan Tank Complete to release to Assembly.'
+        );
+      } else if (data.next_piece) {
+        pendingPiece = Number(data.next_piece);
+        warn(`Piece complete. Continue with Piece ${data.next_piece}, then scan a phase.`);
+      } else {
+        pendingPiece = null;
+      }
     }
     await loadConfig();
+    if (fabSimplified) {
+      // loadConfig may restore machine pending — keep Simplified on scan + cards after Piece Complete.
+      resetFabSelectionForm();
+      renderFabSimplifiedUi();
+      focusScanInput();
+    }
+    if (offerTankComplete) {
+      openTankCompletePrompt(data);
+    }
     return;
   }
   if (data.action === 'part_complete' || data.action === 'tank_complete') {
+    closeTankCompletePrompt();
     session = null;
     pendingConfirmer = null;
     phaseTimeSummary = [];
@@ -3493,15 +3627,22 @@ async function domeInstallAction(kind, inst) {
     }
     await loadConfig();
     restoreFabKeepAfterLoadConfig(data, inst);
-    // FAB Finish Install only: ask Change Phase vs leave Idle (after backend success).
+    // Phase-Based FAB Finish: ask Change Phase vs Idle. Simplified FAB keeps the production card
+    // running — no Change Phase prompt (workflow has no phases).
     if (
       kind === 'finish' &&
       data &&
-      (data.keep_kiosk_tank === true || data.fab_dome_install === true)
+      (data.keep_kiosk_tank === true || data.fab_dome_install === true) &&
+      !fabSimplified &&
+      data.fab_simplified !== true
     ) {
       openDomeFinishNextModal(pendingTank || data.tank_number || inst.tank_number, pendingPiece);
       return;
     }
+    if (kind === 'finish' && data && (fabSimplified || data.fab_simplified === true)) {
+      warn(DOME_I18N ? DOME_I18N.msg(data, vars) : data.message);
+    }
+    if (fabSimplified) renderFabSimplifiedUi();
     focusScanInput();
   } finally {
     domeActionBusy = false;
@@ -3550,6 +3691,7 @@ window.addEventListener('factory-lang-change', () => {
   if (fabSimplified) renderFabSimplifiedUi();
   else if (domeInstallMode) renderUi();
   else renderUi();
+  if (tankCompletePrompt) openTankCompletePrompt(tankCompletePrompt);
   const a = document.activeElement;
   if (a && a.id === 'factoryLangSelect') a.blur();
   focusScanInput();
@@ -3751,6 +3893,28 @@ if (els.employeeOutModal) {
   els.employeeOutModal.addEventListener('click', (e) => {
     if (e.target === els.employeeOutModal) {
       closeEmployeeOutModal();
+      focusScanInput();
+    }
+  });
+}
+if (els.btnTankCompleteNotNow) {
+  els.btnTankCompleteNotNow.addEventListener('mousedown', (e) => e.preventDefault());
+  els.btnTankCompleteNotNow.addEventListener('click', () => {
+    closeTankCompletePrompt();
+    // Ready-for-Tank-Complete card remains; operator can complete later without rescan.
+    if (fabSimplified) renderFabSimplifiedUi();
+    focusScanInput();
+  });
+}
+if (els.btnTankCompleteConfirm) {
+  els.btnTankCompleteConfirm.addEventListener('mousedown', (e) => e.preventDefault());
+  els.btnTankCompleteConfirm.addEventListener('click', () => void confirmTankCompleteFromPrompt());
+}
+if (els.tankCompletePromptModal) {
+  els.tankCompletePromptModal.addEventListener('click', (e) => {
+    if (e.target === els.tankCompletePromptModal) {
+      closeTankCompletePrompt();
+      if (fabSimplified) renderFabSimplifiedUi();
       focusScanInput();
     }
   });
