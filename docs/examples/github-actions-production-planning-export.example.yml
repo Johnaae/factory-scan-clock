@@ -1,0 +1,64 @@
+# EXAMPLE ONLY — NOT AN ACTIVE GITHUB ACTIONS WORKFLOW
+# Location intentionally outside .github/workflows/ so GitHub will NOT execute it.
+#
+# Preferred production scheduler: GitHub Actions (same family as neon-backup.yml).
+# Production activation is NOT approved.
+#
+# Design notes:
+# - GitHub Actions cron is UTC and commonly starts late (minutes, sometimes longer).
+# - Do not rely on an exact 23:00 America/Chicago minute match.
+# - Schedule the workflow more frequently (for example every 15 minutes) and let
+#   the job runner decide whether the local occurrence is due, using persisted
+#   settings (timezone, localTime, frequency, weeklyDay).
+# - CST = UTC-6, CDT = UTC-5. 23:00 America/Chicago is 05:00 UTC in winter and
+#   04:00 UTC in summer. Frequent UTC polling plus timezone-aware gating avoids
+#   deploying code when the local clock changes.
+# - Duplicate invocations are prevented by scheduled_execution_key + SUCCESS uniqueness.
+# - Missed-schedule recovery: if the local scheduled time has passed on the same
+#   local day/week and no SUCCESS exists for that key, the job may still run.
+# - workflow_dispatch supports a future authorized manual trigger.
+# - Automatic export remains disabled by default in settings.
+# - Secrets: dedicated machine token / DATABASE_URL. Never a manager password.
+# - Keep the existing local database guard on development CLI paths.
+# - A separate explicitly authorized production execution path is required later
+#   (PLANNING_EXPORT_ALLOW_PRODUCTION=true plus machine authentication).
+#
+# Expected precision: best-effort within the polling interval plus Actions delay,
+# not second-accurate. Idempotency keys, not wall-clock equality, prevent duplicates.
+
+name: Production Planning Export (EXAMPLE — DISABLED)
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: '*/15 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-planning-export
+  cancel-in-progress: false
+
+jobs:
+  export:
+    if: false # hard-disabled example
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run export job (placeholder)
+        env:
+          PLANNING_EXPORT_JOB_TOKEN: ${{ secrets.PLANNING_EXPORT_JOB_TOKEN }}
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          PLANNING_EXPORT_AUTO_ENABLED: 'false'
+        run: |
+          echo "Example only. Production execution path is not authorized in Phase 3.1."
+          exit 1

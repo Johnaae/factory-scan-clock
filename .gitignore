@@ -16,9 +16,15 @@ installer-assets/**/*.tmp
 logs/
 
 tmp-exports/
+exports/planning/
+exports/planning-jobs/
 
 scripts/test-*.js
 !scripts/test-fab-labor-accounting-regression.js
+!scripts/test-production-planning-export.js
+!scripts/test-production-planning-export-job.js
+!scripts/test-production-planning-export-infra.js
+!scripts/test-simplified-fab-tank-complete.js
 scripts/debug-*.js
 scripts/check-*.js
 scripts/cleanup-*.js

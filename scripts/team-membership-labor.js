@@ -1123,10 +1123,23 @@ function createTeamMembershipAndLabor(pool, helpers = {}) {
 
     const originalStart = row.started_at;
     const originalEnd = row.finished_at || row.stopped_at || null;
+    const pausesMap = await canon.loadSessionPausesMap(pool, [id]);
+    const pauses = pausesMap.get(id) || [];
+    const pausedRow = {
+      ...row,
+      _pauses: pauses,
+      _pausesAttached: true,
+      paused_ms: canon.computeSessionPausedMs(row, pauses, Date.now()),
+    };
     const originalDurationMs =
       typeof sessionElapsedMs === 'function'
-        ? sessionElapsedMs(row)
-        : Math.max(0, (toMs(originalEnd || nowIso()) || 0) - (toMs(originalStart) || 0));
+        ? sessionElapsedMs(pausedRow)
+        : Math.max(
+            0,
+            (toMs(originalEnd || nowIso()) || 0) -
+              (toMs(originalStart) || 0) -
+              Math.max(0, Number(pausedRow.paused_ms) || 0)
+          );
 
     let newStart = patch.started_at != null ? new Date(patch.started_at) : new Date(originalStart);
     let newEnd =

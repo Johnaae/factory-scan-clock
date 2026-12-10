@@ -3619,6 +3619,13 @@ const btnTankLaborPdf = document.getElementById('btnTankLaborPdf');
 const btnTankLaborThisWeek = document.getElementById('btnTankLaborThisWeek');
 const btnTankLaborThisMonth = document.getElementById('btnTankLaborThisMonth');
 const btnTankLaborLastMonth = document.getElementById('btnTankLaborLastMonth');
+const planningExportStart = document.getElementById('planningExportStart');
+const planningExportEnd = document.getElementById('planningExportEnd');
+const planningExportHint = document.getElementById('planningExportHint');
+const btnPlanningExportCsv = document.getElementById('btnPlanningExportCsv');
+const btnPlanningExportThisWeek = document.getElementById('btnPlanningExportThisWeek');
+const btnPlanningExportThisMonth = document.getElementById('btnPlanningExportThisMonth');
+const btnPlanningExportLastMonth = document.getElementById('btnPlanningExportLastMonth');
 
 function monthBoundsLocal(d = new Date()) {
   const start = new Date(d.getFullYear(), d.getMonth(), 1);
@@ -3854,6 +3861,68 @@ function exportTankLaborPdf() {
   window.location.href = `/api/summary/tank-labor.pdf?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
 }
 
+function setPlanningExportRange(start, end) {
+  if (planningExportStart) planningExportStart.value = start;
+  if (planningExportEnd) planningExportEnd.value = end;
+}
+
+function setPlanningExportHint(message, isError) {
+  if (!planningExportHint) return;
+  planningExportHint.textContent = message || '';
+  planningExportHint.classList.remove('is-error');
+  if (isError) planningExportHint.classList.add('is-error');
+}
+
+async function exportProductionPlanningCsv() {
+  const start = planningExportStart && planningExportStart.value ? planningExportStart.value : todayLocalDateInput();
+  const end = planningExportEnd && planningExportEnd.value ? planningExportEnd.value : start;
+  if (planningExportStart && !planningExportStart.value) planningExportStart.value = start;
+  if (planningExportEnd && !planningExportEnd.value) planningExportEnd.value = end;
+  if (end < start) {
+    setPlanningExportHint('End date must be greater than or equal to start date.', true);
+    return;
+  }
+  if (btnPlanningExportCsv) {
+    btnPlanningExportCsv.disabled = true;
+    btnPlanningExportCsv.textContent = 'Exporting…';
+  }
+  setPlanningExportHint('Preparing CSV export…');
+  try {
+    const url = `/api/manager/production-planning-export.csv?start=${encodeURIComponent(
+      start
+    )}&end=${encodeURIComponent(end)}&scope=date_range`;
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+      let message = 'Could not export Production Planning CSV.';
+      try {
+        const data = await res.json();
+        if (data && data.message) message = String(data.message);
+      } catch (_err) {
+        // keep fallback
+      }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    const filename = `production-planning-${end || start}.csv`;
+    const href = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(href);
+    setPlanningExportHint(`Exported ${filename}`);
+  } catch (err) {
+    setPlanningExportHint((err && err.message) || 'Could not export Production Planning CSV.', true);
+  } finally {
+    if (btnPlanningExportCsv) {
+      btnPlanningExportCsv.disabled = false;
+      btnPlanningExportCsv.textContent = 'Export CSV';
+    }
+  }
+}
+
 async function loadProductionNotes() {
   if (!productionNotesBody) return;
   if (managerSessionExpired()) return;
@@ -3997,6 +4066,31 @@ if (btnTankLaborLastMonth) {
 }
 if (tankLaborStart) tankLaborStart.addEventListener('change', () => void loadTankLaborReport());
 if (tankLaborEnd) tankLaborEnd.addEventListener('change', () => void loadTankLaborReport());
+if (btnPlanningExportCsv) btnPlanningExportCsv.addEventListener('click', () => void exportProductionPlanningCsv());
+if (btnPlanningExportThisWeek) {
+  btnPlanningExportThisWeek.addEventListener('click', () => {
+    const b = weekBoundsLocalSun();
+    setPlanningExportRange(b.start, b.end);
+    setPlanningExportHint('');
+  });
+}
+if (btnPlanningExportThisMonth) {
+  btnPlanningExportThisMonth.addEventListener('click', () => {
+    const b = monthBoundsLocal();
+    setPlanningExportRange(b.start, b.end);
+    setPlanningExportHint('');
+  });
+}
+if (btnPlanningExportLastMonth) {
+  btnPlanningExportLastMonth.addEventListener('click', () => {
+    const d = new Date();
+    const b = monthBoundsLocal(new Date(d.getFullYear(), d.getMonth() - 1, 1));
+    setPlanningExportRange(b.start, b.end);
+    setPlanningExportHint('');
+  });
+}
+if (planningExportStart) planningExportStart.addEventListener('change', () => setPlanningExportHint(''));
+if (planningExportEnd) planningExportEnd.addEventListener('change', () => setPlanningExportHint(''));
 if (tankLaborBody) {
   tankLaborBody.addEventListener('click', (event) => {
     const toggle = event.target.closest('[data-labor-toggle]');
@@ -4085,6 +4179,10 @@ if (tankReportBackdrop) {
 }
 
 window.addEventListener('load', () => {
+  if (planningExportStart && planningExportEnd) {
+    const month = monthBoundsLocal();
+    setPlanningExportRange(month.start, month.end);
+  }
   void refreshAll();
   void refreshAuthUi();
   setInterval(() => void loadProductionNotes(), 30000);

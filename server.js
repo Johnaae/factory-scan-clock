@@ -15,6 +15,7 @@ const {
   buildTankLaborRangePdfBuffer,
 } = require('./scripts/production-report-pdf');
 const { createTankLaborRangeReport } = require('./scripts/tank-labor-range-report');
+const { createProductionPlanningExport } = require('./scripts/production-planning-export');
 const canonFabLabor = require('./scripts/canonical-fab-labor');
 const {
   tankReportBaseName,
@@ -5021,6 +5022,7 @@ const tankLaborRange = createTankLaborRangeReport(pool, {
   sessionElapsedMs: (...args) => phase1.sessionElapsedMs(...args),
   parseLocalDate,
 });
+let planningExport = null;
 
 // Heal any tanks whose persistent rework_required was wiped to paused by End Shift.
 void dbReady
@@ -5116,6 +5118,14 @@ const phase3Claim = createPhase3EmployeeClaim(pool, { nowIso, phase2 });
 /** Phase 3 Bulkhead Shop (Dome kiosk) + Bulkhead Inventory — create before Dome so Lunch/Resume/End Shift can hook in. */
 const { createTankDepartments } = require('./scripts/tank-departments');
 const tankDepartments = createTankDepartments(pool);
+planningExport = createProductionPlanningExport(pool, {
+  phase1,
+  phase2,
+  tankDepartments,
+  nowIso,
+  longSessionThresholdHours: 48,
+  staleOpenSessionThresholdHours: 48,
+});
 const { createPhase3Bulkhead } = require('./scripts/phase3-bulkhead');
 const phase3Bulkhead = createPhase3Bulkhead(pool, {
   nowIso,
@@ -5735,8 +5745,67 @@ async function handleWindingScanAction(machine, body) {
   }
 
   if (parsed.type === 'alert') {
-    const result = await phase1.createAlert(machine, barcode, session, {
+    const explicitTarget = Boolean(
+      pending.tank || pending.piece != null || body.tank_id != null || body.session_id != null
+    );
+    let alertSession = session;
+    if (body.session_id != null) {
+      const requestedSessionId = Number(body.session_id);
+      alertSession =
+        openRows.find((r) => Number(r.id) === requestedSessionId && Number(r.machine_id) === Number(machine.id)) ||
+        null;
+      if (!alertSession) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: 'invalid_qa_qc_target',
+            message: 'QA/QC target session was not found on this machine.',
+          },
+        };
+      }
+    }
+    if (explicitTarget) {
+      if (!alertSession) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            ok: false,
+            error: pending.piece == null && body.session_id == null ? 'need_piece' : 'invalid_qa_qc_target',
+            message: 'Select the tank and piece before scanning QA/QC.',
+          },
+        };
+      }
+      if (body.tank_id != null && Number(alertSession.tank_id) !== Number(body.tank_id)) {
+        return {
+          ok: false,
+          status: 409,
+          body: { ok: false, error: 'qa_qc_target_mismatch', message: 'QA/QC target does not match the selected tank.' },
+        };
+      }
+      if (pending.piece != null && Number(alertSession.piece_number || 1) !== Number(pending.piece)) {
+        return {
+          ok: false,
+          status: 409,
+          body: { ok: false, error: 'qa_qc_target_mismatch', message: 'QA/QC target does not match the selected piece.' },
+        };
+      }
+      if (
+        pending.tank &&
+        String(alertSession.tank_number || '').toUpperCase() !== String(pending.tank).toUpperCase()
+      ) {
+        return {
+          ok: false,
+          status: 409,
+          body: { ok: false, error: 'qa_qc_target_mismatch', message: 'QA/QC target does not match the selected tank.' },
+        };
+      }
+    }
+    const result = await phase1.createAlert(machine, barcode, alertSession, {
       notes: body.notes || body.issue_note || null,
+      allowSessionFallback: !explicitTarget && !alertSession,
     });
     if (!result.ok) return result;
     if (result.body && result.body.alert && result.body.alert.id) {
@@ -5746,8 +5815,33 @@ async function handleWindingScanAction(machine, body) {
   }
 
   if (parsed.type === 'qa_qc_resolve') {
+    const explicitTarget = Boolean(
+      pending.tank ||
+        pending.piece != null ||
+        body.tank_id != null ||
+        body.session_id != null ||
+        body.alert_id != null
+    );
+    if (explicitTarget && !session && body.alert_id == null && body.session_id == null && body.tank_id == null) {
+      return {
+        ok: false,
+        status: 409,
+        body: {
+          ok: false,
+          error: 'invalid_qa_qc_target',
+          message: 'Select the tank and piece before resolving QA/QC.',
+        },
+      };
+    }
     const result = await phase1.resolveQaQcForMachine(machine, {
-      session,
+      session: explicitTarget ? session || undefined : session || undefined,
+      tank_id: body.tank_id != null ? Number(body.tank_id) : undefined,
+      tank_number: pending.tank || undefined,
+      piece_number: pending.piece != null ? Number(pending.piece) : undefined,
+      session_id: body.session_id != null ? Number(body.session_id) : undefined,
+      alert_id: body.alert_id != null ? Number(body.alert_id) : undefined,
+      explicit_target: explicitTarget,
+      allow_legacy_selection: !explicitTarget,
       resolution_note: body.resolution_note || body.notes || null,
       resolved_by: body.resolved_by || 'kiosk',
     });
@@ -5938,8 +6032,18 @@ async function handleWindingScanAction(machine, body) {
 
   // Legacy: tank/phase require a day team assignment.
   // Simplified FAB: tank entry does NOT require a team barcode / assignment.
+  // Simplified FAB Tank Complete also does not require a current-day team assignment.
+  // Internal FAB assignment is day-scoped, so a tank left Ready for Tank Complete
+  // (or finished after the assignment day rolled over) must still release without a team scan.
   if ((parsed.type === 'tank' || parsed.type === 'phase') && !assignment) {
-    if (!(fabSimplified && parsed.type === 'tank')) {
+    const simplifiedTankComplete =
+      fabSimplified &&
+      parsed.type === 'phase' &&
+      (() => {
+        const ph = phase1.resolvePhase(parsed.value);
+        return Boolean(ph && (ph.code === 'TANK_COMPLETE' || ph.code === 'PART_COMPLETE'));
+      })();
+    if (!(fabSimplified && parsed.type === 'tank') && !simplifiedTankComplete) {
       return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
     }
   }
@@ -7172,17 +7276,103 @@ app.post('/api/kiosk/winding/action', async (req, res) => {
     } else if (action === 'end_shift') {
       result = await phase1.endShiftSession(machine, { confirmed: body.confirmed === true });
     } else if (action === 'alert') {
-      const session = await phase1.getOpenSession(machine.id);
-      result = await phase1.createAlert(machine, body.barcode || body.alert, session, {
-        notes: body.notes || body.issue_note || null,
-      });
+      const pendingAlert = body.pending || {};
+      const hasTarget =
+        body.session_id != null ||
+        body.alert_id != null ||
+        body.tank_id != null ||
+        pendingAlert.tank ||
+        pendingAlert.piece != null ||
+        body.piece_number != null;
+      let session = null;
+      if (body.session_id != null) {
+        const openRows = await phase1.getOpenSessionsForMachine(machine.id);
+        session =
+          openRows.find(
+            (r) => Number(r.id) === Number(body.session_id) && Number(r.machine_id) === Number(machine.id)
+          ) || null;
+        if (!session) {
+          result = {
+            ok: false,
+            status: 409,
+            body: {
+              ok: false,
+              error: 'invalid_qa_qc_target',
+              message: 'QA/QC target session was not found on this machine.',
+            },
+          };
+        }
+      } else if (body.tank_id != null || pendingAlert.tank || body.piece_number != null || pendingAlert.piece != null) {
+        const pieceNumber =
+          body.piece_number != null
+            ? Number(body.piece_number)
+            : pendingAlert.piece != null
+              ? Number(pendingAlert.piece)
+              : null;
+        if (pieceNumber == null) {
+          result = {
+            ok: false,
+            status: 409,
+            body: { ok: false, error: 'need_piece', message: 'Select the piece before scanning QA/QC.' },
+          };
+        } else if (body.tank_id != null) {
+          session = await phase1.getOpenSessionForPiece(machine.id, Number(body.tank_id), pieceNumber);
+        } else if (pendingAlert.tank) {
+          const openRows = await phase1.getOpenSessionsForMachine(machine.id);
+          const tankNorm = String(pendingAlert.tank).toUpperCase();
+          session =
+            openRows.find(
+              (r) =>
+                String(r.tank_number || '').toUpperCase() === tankNorm &&
+                Number(r.piece_number || 1) === pieceNumber
+            ) || null;
+        }
+        if (!result && !session) {
+          result = {
+            ok: false,
+            status: 409,
+            body: {
+              ok: false,
+              error: 'invalid_qa_qc_target',
+              message: 'Select the tank and piece before scanning QA/QC.',
+            },
+          };
+        }
+      } else if (!hasTarget) {
+        session = await phase1.getOpenSession(machine.id);
+      }
+      if (!result) {
+        result = await phase1.createAlert(machine, body.barcode || body.alert || 'ALERT:QA_QC', session, {
+          notes: body.notes || body.issue_note || null,
+          allowSessionFallback: !hasTarget && !session,
+        });
+      }
       if (result.ok && result.body && result.body.alert && result.body.alert.id) {
         alertEmail.queueNewAlertEmail(result.body.alert.id);
       }
     } else if (action === 'resolve_qa_qc') {
-      const session = await phase1.getOpenSession(machine.id);
+      const pendingResolve = body.pending || {};
+      const hasTarget =
+        body.alert_id != null ||
+        body.session_id != null ||
+        body.tank_id != null ||
+        body.tank_number ||
+        pendingResolve.tank ||
+        body.piece_number != null ||
+        pendingResolve.piece != null;
       result = await phase1.resolveQaQcForMachine(machine, {
-        session,
+        alert_id: body.alert_id != null ? Number(body.alert_id) : undefined,
+        session_id: body.session_id != null ? Number(body.session_id) : undefined,
+        tank_id: body.tank_id != null ? Number(body.tank_id) : undefined,
+        tank_number: body.tank_number || pendingResolve.tank || undefined,
+        piece_number:
+          body.piece_number != null
+            ? Number(body.piece_number)
+            : pendingResolve.piece != null
+              ? Number(pendingResolve.piece)
+              : undefined,
+        require_explicit_target: true,
+        explicit_target: Boolean(hasTarget),
         resolution_note: body.resolution_note || body.notes || null,
         resolved_by: body.resolved_by || 'kiosk',
       });
@@ -11702,6 +11892,7 @@ async function buildTankDailySummary(date) {
         else if (reason === 'lunch') production_status = 'Lunch';
         else if (reason === 'downtime') production_status = 'Downtime';
         else if (reason === 'end_shift') production_status = 'End Shift';
+        else if (reason === 'qa_qc') production_status = 'QA/QC';
         else production_status = 'Paused';
       }
     } else if (tankStatus === 'paused') {
@@ -11952,6 +12143,54 @@ app.get('/api/summary/tank-labor.pdf', async (req, res) => {
   } catch (err) {
     console.error('[summary tank-labor pdf]', err);
     return res.status(500).json({ ok: false, error: 'server_error', message: 'Could not export tank labor PDF.' });
+  }
+});
+
+/**
+ * Dedicated Production Planning export payload (JSON) for manager-only review.
+ * Separate contract from existing Daily Summary / Tank Labor / Tank Report exports.
+ */
+app.get('/api/manager/production-planning-export', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningExport.buildReport({ startDate: start, endDate: end, scope });
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error('[production-planning-export]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not build Production Planning export.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-export.csv', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningExport.buildReport({ startDate: start, endDate: end, scope });
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const body = planningExport.buildCsv(result.body);
+    const stamp = end || start || localDateString();
+    const name = `production-planning-${stamp}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    return res.send(body);
+  } catch (err) {
+    console.error('[production-planning-export csv]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not export Production Planning CSV.',
+    });
   }
 });
 

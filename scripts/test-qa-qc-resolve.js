@@ -8,11 +8,8 @@ require('./load-env');
 const { Pool } = require('pg');
 const { createPoolOptions } = require('./db-config');
 const { createPhase1ProductionLogic } = require('./phase1-production-logic');
-const { runSchemaMigrationWithPool } = require('./schema-migrate');
-
 (async () => {
   const pool = new Pool(createPoolOptions());
-  await runSchemaMigrationWithPool(pool, { log: { log() {}, warn() {} } });
 
   const nowIso = () => new Date().toISOString();
   const normalizeTankNumber = (v) => String(v || '').trim().toUpperCase();
@@ -82,19 +79,20 @@ const { runSchemaMigrationWithPool } = require('./schema-migrate');
     weekBoundsLocal,
   });
 
-  const machine = (await phase1.fetchCanonicalWindingMachines())[0];
-  const team = (await pool.query(`SELECT id, name, barcode, active FROM teams WHERE active = 1 ORDER BY id ASC LIMIT 1`))
-    .rows[0];
+  const stampMachine = Date.now().toString(36).slice(-6);
+  const machineInsert = await pool.query(
+    `INSERT INTO machines (name, code, barcode, kiosk_slug, sort_order, active, workflow, created_at, updated_at)
+     VALUES ($1,$2,$3,$4,999,1,'winding',NOW(),NOW()) RETURNING *`,
+    [`QA resolve ${stampMachine}`, `QARES-${stampMachine}`, `QARES-${stampMachine}`, `qares-${stampMachine}`]
+  );
+  const machine = machineInsert.rows[0];
+  const teamInsert = await pool.query(
+    `INSERT INTO teams (name, barcode, active, created_at, updated_at)
+     VALUES ($1,$2,1,NOW(),NOW()) RETURNING *`,
+    [`QA resolve team ${stampMachine}`, `QARES-TEAM-${stampMachine}`]
+  );
+  const team = teamInsert.rows[0];
   if (!machine || !team) throw new Error('Need machine + team');
-
-  const leftovers = await phase1.getOpenSessionsForMachine(machine.id);
-  for (const row of leftovers) {
-    await pool.query(
-      `UPDATE machine_sessions SET status = 'finished', finished_at = COALESCE(stopped_at, NOW()), updated_at = NOW() WHERE id = $1`,
-      [row.id]
-    );
-  }
-  await pool.query(`UPDATE machines SET active_tank_id = NULL WHERE id = $1`, [machine.id]);
 
   const suffix = Date.now().toString().slice(-5);
   const tA = `QA${suffix}`;
@@ -125,7 +123,8 @@ const { runSchemaMigrationWithPool } = require('./schema-migrate');
   await new Promise((r) => setTimeout(r, 3000));
   open = await phase1.getOpenSessionsForMachine(machine.id);
   byTank = Object.fromEntries(open.map((r) => [r.tank_number, r]));
-  const productiveBeforeMs = phase1.sessionElapsedMs(byTank[tA]);
+  const productiveBeforeMs = await phase1.sessionProductiveElapsedMs(byTank[tA]);
+  const mappedBefore = await phase1.mapSession(byTank[tA]);
   if (productiveBeforeMs < 2000) throw new Error(`expected ~3s productive before QA/QC, got ${productiveBeforeMs}`);
 
   const alert = await phase1.createAlert(machine, 'ALERT:QA_QC', byTank[tA], {
@@ -199,7 +198,10 @@ const { runSchemaMigrationWithPool } = require('./schema-migrate');
   }
   if (byTank[tB].status !== 'running') throw new Error('Tank B should remain running');
 
-  const productiveAfterMs = phase1.sessionElapsedMs(byTank[tA]);
+  const productiveAfterMs = await phase1.sessionProductiveElapsedMs(byTank[tA]);
+  const mappedAfter = await phase1.mapSession(byTank[tA]);
+  const summaryAfter = await phase1.fetchTankPhaseTimeSummary(byTank[tA].tank_id, { pieceNumber: 1 });
+  const hotCoatAfter = summaryAfter.find((p) => p.phase_code === 'HOT_COAT');
   // After resume, elapsed should be ~productive before QA (~3s), not include the 5s QA window.
   if (productiveAfterMs > productiveBeforeMs + 2500) {
     throw new Error(
@@ -209,6 +211,21 @@ const { runSchemaMigrationWithPool } = require('./schema-migrate');
   if (Math.abs(productiveAfterMs - productiveBeforeMs) > 2500) {
     throw new Error(
       `Hot Coat elapsed drifted too far after resolve: before=${productiveBeforeMs} after=${productiveAfterMs}`
+    );
+  }
+  if (mappedAfter.elapsed_ms > mappedBefore.elapsed_ms + 2500) {
+    throw new Error(
+      `Mapped Hot Coat included QA/QC time: before=${mappedBefore.elapsed_ms} after=${mappedAfter.elapsed_ms}`
+    );
+  }
+  if (!hotCoatAfter || hotCoatAfter.total_duration_ms > productiveBeforeMs + 2500) {
+    throw new Error(
+      `Hot Coat phase summary included QA/QC time: before=${productiveBeforeMs} summary=${hotCoatAfter && hotCoatAfter.total_duration_ms}`
+    );
+  }
+  if (!(mappedAfter.wall_elapsed_ms > mappedAfter.elapsed_ms + 3000)) {
+    throw new Error(
+      `Wall clock should still include the QA window: wall=${mappedAfter.wall_elapsed_ms} productive=${mappedAfter.elapsed_ms}`
     );
   }
   console.log('OK Resolve resumes Hot Coat without counting QA/QC time');
@@ -233,6 +250,9 @@ const { runSchemaMigrationWithPool } = require('./schema-migrate');
 
   await cleanupTank(tA);
   await cleanupTank(tB);
+  await pool.query(`DELETE FROM machine_sessions WHERE machine_id = $1`, [machine.id]);
+  await pool.query(`DELETE FROM machines WHERE id = $1`, [machine.id]);
+  await pool.query(`DELETE FROM teams WHERE id = $1`, [team.id]);
   await pool.end();
   console.log('PASS QA/QC resolve workflow');
 })().catch((err) => {

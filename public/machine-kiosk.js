@@ -158,6 +158,7 @@ let noteMode = 'general'; // general | correction
 let pendingCorrectionBarcode = null;
 let downtimeReasons = [];
 let openQaQc = null;
+let qaResolveTarget = null;
 /** Legacy exclusive: post-QA Ready for Dome Install (tank-level only). */
 let domeInstallMode = false;
 /** FAB path: dome inventory install is available alongside normal FAB piece/phase UI. */
@@ -1133,6 +1134,23 @@ function closeResolveQaQcModal() {
   focusScanInput();
 }
 
+function currentQaResolveTarget() {
+  if (qaResolveTarget) return qaResolveTarget;
+  const sess = focusedSession() || session;
+  return {
+    tank_id: sess && sess.tank_id != null ? Number(sess.tank_id) : null,
+    tank_number: (sess && sess.tank_number) || pendingTank || null,
+    piece_number:
+      sess && sess.piece_number != null
+        ? Number(sess.piece_number)
+        : pendingPiece != null
+          ? Number(pendingPiece)
+          : null,
+    session_id: sess && sess.id != null ? Number(sess.id) : null,
+    alert_id: openQaQc && openQaQc.id != null ? Number(openQaQc.id) : null,
+  };
+}
+
 async function submitResolveQaQc(includeNote) {
   if (!selectedHasOpenQaQc()) {
     warn('No open QA/QC issue for this piece.');
@@ -1143,11 +1161,19 @@ async function submitResolveQaQc(includeNote) {
     includeNote && els.resolveQaQcNote ? String(els.resolveQaQcNote.value || '').trim() : '';
   const resolvedBy =
     assignment && assignment.team_name ? `kiosk:${assignment.team_name}` : 'kiosk';
+  const target = currentQaResolveTarget();
   closeResolveQaQcModal();
+  qaResolveTarget = null;
   const data = await postAction({
     action: 'resolve_qa_qc',
     resolution_note: note || null,
     resolved_by: resolvedBy,
+    tank_id: target.tank_id,
+    tank_number: target.tank_number,
+    piece_number: target.piece_number,
+    session_id: target.session_id,
+    alert_id: target.alert_id,
+    pending: { tank: target.tank_number, piece: target.piece_number },
   });
   if (!data) {
     focusScanInput();
@@ -1829,9 +1855,27 @@ async function fabCardAction(action, tankId, piece, tankNumber) {
     return;
   }
   if (action === 'resolve_qa') {
+    const card = (fabProductionCards || []).find(
+      (c) => Number(c.tank_id) === Number(tankId) && Number(c.piece_number) === Number(piece)
+    );
+    qaResolveTarget = {
+      tank_id: Number(tankId),
+      tank_number: tankNumber || (card && card.tank_number) || null,
+      piece_number: Number(piece),
+      session_id: card && card.session && card.session.id != null ? Number(card.session.id) : null,
+      alert_id:
+        card && card.open_qa_qc && card.open_qa_qc.id != null
+          ? Number(card.open_qa_qc.id)
+          : card && card.session && card.session.open_qa_qc_id != null
+            ? Number(card.session.open_qa_qc_id)
+            : null,
+    };
     openResolveQaQcModal();
     return;
   }
+  const card = (fabProductionCards || []).find(
+    (c) => Number(c.tank_id) === Number(tankId) && Number(c.piece_number) === Number(piece)
+  );
   const barcodeMap = {
     lunch: 'STOP:LUNCH',
     resume: 'RESUME',
@@ -1847,6 +1891,8 @@ async function fabCardAction(action, tankId, piece, tankNumber) {
     barcode,
     pending,
     tank_id: tankId,
+    piece_number: piece != null ? Number(piece) : null,
+    session_id: card && card.session && card.session.id != null ? Number(card.session.id) : null,
     ...confirmerPayload(),
   });
   if (data) await consumeScanResult(data);

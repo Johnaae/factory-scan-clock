@@ -271,6 +271,38 @@
         </div>
       </section>
 
+      <section class="card manager-card" id="planningExportSection">
+        <div class="card-header">
+          <div class="card-header-main">
+            <h2 class="card-title">Production Planning Export</h2>
+            <p class="card-kicker">
+              Dedicated CSV for external production planning. Includes production status, completion dates, labor hours, and associated QA/QC notes.
+            </p>
+          </div>
+          <div class="toolbar">
+            <button id="btnPlanningExportThisWeek" class="btn btn-sm" type="button">This Week</button>
+            <button id="btnPlanningExportThisMonth" class="btn btn-sm" type="button">This Month</button>
+            <button id="btnPlanningExportLastMonth" class="btn btn-sm" type="button">Last Month</button>
+            <button id="btnPlanningExportCsv" class="btn btn-sm btn-primary" type="button">Export CSV</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="split split-2" style="align-items: end; gap: 12px; max-width: 520px">
+            <div class="field">
+              <label for="planningExportStart">Start date</label>
+              <input id="planningExportStart" type="date" />
+            </div>
+            <div class="field">
+              <label for="planningExportEnd">End date</label>
+              <input id="planningExportEnd" type="date" />
+            </div>
+          </div>
+          <p class="muted" id="planningExportHint" style="margin-top: 10px">
+            Includes production status, completion dates, labor hours, and associated QA/QC notes. Uses America/Chicago business-date boundaries. Date range includes active tanks plus tanks with relevant production activity in the selected range.
+          </p>
+        </div>
+      </section>
+
       <section class="card manager-card" id="productionNotesSection">
         <div class="card-header">
           <div class="card-header-main">
@@ -910,7 +942,7 @@
     <script src="/machine-dashboard.js?v=13"></script>
     <script src="/team-dashboard.js?v=7"></script>
     <script src="/alert-sound.js?v=session-1"></script>
-    <script src="/manager.js?v=42"></script>
+    <script src="/manager.js?v=44"></script>
     <script>
       document.addEventListener('DOMContentLoaded', () => {
         if (window.FactoryI18n) {

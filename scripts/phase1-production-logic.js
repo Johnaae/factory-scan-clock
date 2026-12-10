@@ -433,7 +433,8 @@ function createPhase1ProductionLogic(deps) {
     return 'Idle';
   }
 
-  function sessionElapsedMs(session, nowMs = Date.now()) {
+  /** Raw wall-clock span. Does not subtract pauses. */
+  function sessionWallElapsedMs(session, nowMs = Date.now()) {
     if (!session) return 0;
     const startMs = new Date(session.started_at).getTime();
     if (Number.isNaN(startMs)) return 0;
@@ -444,13 +445,44 @@ function createPhase1ProductionLogic(deps) {
       endMs = new Date(session.stopped_at).getTime();
     }
     if (Number.isNaN(endMs) || endMs <= startMs) return 0;
+    return Math.max(0, endMs - startMs);
+  }
+
+  function sessionPauseDataLoaded(session) {
+    return Boolean(session && Array.isArray(session._pauses));
+  }
+
+  /**
+   * Productive elapsed time. Subtracts attached pause intervals, including QA/QC.
+   * Missing pause data is not treated as "no pauses" when paused_ms was never loaded.
+   * Call sessionProductiveElapsedMs when the row may not yet have pause data.
+   */
+  function sessionElapsedMs(session, nowMs = Date.now()) {
+    if (!session) return 0;
+    const wallMs = sessionWallElapsedMs(session, nowMs);
+    if (wallMs <= 0) return 0;
     let pausedMs = 0;
     if (Array.isArray(session._pauses)) {
       pausedMs = canon.computeSessionPausedMs(session, session._pauses, nowMs);
+    } else if (
+      session._pausesAttached &&
+      session.paused_ms != null &&
+      Number.isFinite(Number(session.paused_ms))
+    ) {
+      pausedMs = Math.max(0, Number(session.paused_ms));
     } else if (session.paused_ms != null && Number.isFinite(Number(session.paused_ms))) {
+      // Mapped sessions carry paused_ms computed from loaded pause rows.
       pausedMs = Math.max(0, Number(session.paused_ms));
     }
-    return Math.max(0, endMs - startMs - pausedMs);
+    return Math.max(0, wallMs - pausedMs);
+  }
+
+  function sessionQaQcPauseMs(session, nowMs = Date.now()) {
+    if (!session || !Array.isArray(session._pauses)) return 0;
+    const qaPauses = session._pauses.filter(
+      (p) => String(p.pause_reason || '').trim().toLowerCase() === 'qa_qc'
+    );
+    return canon.computeSessionPausedMs(session, qaPauses, nowMs);
   }
 
   async function attachPausesToSessions(rows) {
@@ -464,9 +496,46 @@ function createPhase1ProductionLogic(deps) {
     for (const r of list) {
       const pauses = pausesMap.get(Number(r.id)) || [];
       r._pauses = pauses;
+      r._pausesAttached = true;
       r.paused_ms = canon.computeSessionPausedMs(r, pauses, now);
     }
     return list;
+  }
+
+  /** Productive duration with pause rows loaded when the caller only has a raw session row. */
+  async function sessionProductiveElapsedMs(session, nowMs = Date.now()) {
+    if (!session) return 0;
+    if (!Array.isArray(session._pauses) && session.id != null) {
+      await attachPausesToSessions([session]);
+    }
+    return sessionElapsedMs(session, nowMs);
+  }
+
+  async function sessionDurationBreakdown(session, nowMs = Date.now()) {
+    if (!session) {
+      return {
+        wall_ms: 0,
+        productive_ms: 0,
+        pause_ms: 0,
+        qa_qc_pause_ms: 0,
+        pauses_loaded: false,
+      };
+    }
+    if (!Array.isArray(session._pauses) && session.id != null) {
+      await attachPausesToSessions([session]);
+    }
+    const wallMs = sessionWallElapsedMs(session, nowMs);
+    const productiveMs = sessionElapsedMs(session, nowMs);
+    const pauseMs = Array.isArray(session._pauses)
+      ? canon.computeSessionPausedMs(session, session._pauses, nowMs)
+      : 0;
+    return {
+      wall_ms: wallMs,
+      productive_ms: productiveMs,
+      pause_ms: pauseMs,
+      qa_qc_pause_ms: sessionQaQcPauseMs(session, nowMs),
+      pauses_loaded: Array.isArray(session._pauses),
+    };
   }
 
   function formatElapsedDisplay(ms) {
@@ -701,6 +770,11 @@ function createPhase1ProductionLogic(deps) {
     let phase_summaries = [];
     let sessions = [];
     let selected_phase_code = opts.phaseCode ? String(opts.phaseCode).trim().toUpperCase() : null;
+    let productionPhases = WINDING_PHASES.filter((p) => {
+      if (p.completes || p.piece_complete) return false;
+      if (p.code === 'FAB_PRODUCTION') return false;
+      return true;
+    });
 
     if (selectedPieceNumber != null) {
       const { rows } = await pool.query(
@@ -718,7 +792,7 @@ function createPhase1ProductionLogic(deps) {
         (r) => String(r.activity_code || '').trim().toUpperCase() === 'FAB_PRODUCTION'
       );
       await attachPausesToSessions(rows);
-      const productionPhases = WINDING_PHASES.filter((p) => {
+      productionPhases = WINDING_PHASES.filter((p) => {
         if (p.completes || p.piece_complete) return false;
         if (p.code === 'FAB_PRODUCTION' && !hasFabProductionSessions) return false;
         return true;
@@ -1265,6 +1339,7 @@ function createPhase1ProductionLogic(deps) {
     if (!Array.isArray(row._pauses)) {
       await attachPausesToSessions([row]);
     }
+    const wallMs = sessionWallElapsedMs(row);
     const elapsedMs = sessionElapsedMs(row);
     return {
       id: Number(row.id),
@@ -1286,7 +1361,10 @@ function createPhase1ProductionLogic(deps) {
       resumed_at: row.resumed_at || null,
       finished_at: row.finished_at || null,
       paused_ms: Number(row.paused_ms) || 0,
+      wall_elapsed_ms: wallMs,
       elapsed_ms: elapsedMs,
+      productive_elapsed_ms: elapsedMs,
+      qa_qc_pause_ms: sessionQaQcPauseMs(row),
       elapsed_display: formatElapsedDisplay(elapsedMs),
       running_time_display: formatElapsedDisplay(elapsedMs),
       stop_reason: row.stop_reason || null,
@@ -2864,7 +2942,20 @@ function createPhase1ProductionLogic(deps) {
     if (!alertDef) {
       return { ok: false, status: 400, body: { ok: false, error: 'validation', message: 'Unknown alert barcode.' } };
     }
-    const session = sessionOptional || (machine ? await getOpenSession(machine.id) : null);
+    const session =
+      sessionOptional ||
+      (opts.allowSessionFallback === false
+        ? null
+        : machine
+          ? await getOpenSession(machine.id)
+          : null);
+    if (session && machine && session.machine_id != null && Number(session.machine_id) !== Number(machine.id)) {
+      return {
+        ok: false,
+        status: 403,
+        body: { ok: false, error: 'forbidden', message: 'That session does not belong to this machine.' },
+      };
+    }
     if (alertDef.alert_type === 'qa_qc' && !session) {
       return {
         ok: false,
@@ -2988,6 +3079,25 @@ function createPhase1ProductionLogic(deps) {
         body: { ok: false, error: 'already_resolved', message: 'Alert is already resolved.' },
       };
     }
+    if (opts.machineId != null && prior.alert_type === 'qa_qc') {
+      if (prior.machine_id != null && Number(prior.machine_id) !== Number(opts.machineId)) {
+        return {
+          ok: false,
+          status: 403,
+          body: { ok: false, error: 'forbidden', message: 'That QA/QC alert does not belong to this machine.' },
+        };
+      }
+      if (prior.session_id) {
+        const owned = await getSessionById(prior.session_id);
+        if (owned && Number(owned.machine_id) !== Number(opts.machineId)) {
+          return {
+            ok: false,
+            status: 403,
+            body: { ok: false, error: 'forbidden', message: 'That QA/QC alert does not belong to this machine.' },
+          };
+        }
+      }
+    }
     const { rows } = await pool.query(
       `UPDATE alert_events
        SET status = 'resolved',
@@ -2999,12 +3109,27 @@ function createPhase1ProductionLogic(deps) {
       [ts, resolvedBy || null, resolutionNote, Number(id)]
     );
     if (!rows.length) {
-      return { ok: false, status: 404, body: { ok: false, error: 'not_found', message: 'Alert not found or already resolved.' } };
+      return {
+        ok: false,
+        status: 409,
+        body: { ok: false, error: 'already_resolved', message: 'Alert is already resolved.' },
+      };
     }
 
     let resumedSession = null;
     if (prior.alert_type === 'qa_qc' && prior.session_id) {
       const sessionRow = await getSessionById(prior.session_id);
+      if (
+        opts.machineId != null &&
+        sessionRow &&
+        Number(sessionRow.machine_id) !== Number(opts.machineId)
+      ) {
+        return {
+          ok: false,
+          status: 403,
+          body: { ok: false, error: 'forbidden', message: 'That QA/QC alert does not belong to this machine.' },
+        };
+      }
       resumedSession = await resumeSessionAfterQaQc(sessionRow, ts);
       if (sessionRow && sessionRow.machine_id) {
         await setMachineActiveTank(sessionRow.machine_id, sessionRow.tank_id);
@@ -3040,35 +3165,202 @@ function createPhase1ProductionLogic(deps) {
     };
   }
 
+  function qaQcTargetError(status, error, message) {
+    return { ok: false, status, body: { ok: false, error, message } };
+  }
+
+  function optionalPositiveInt(value) {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isInteger(n) && n > 0 ? n : NaN;
+  }
+
+  function optionalPieceNumber(value) {
+    if (value == null || value === '') return null;
+    const n = Number(value);
+    return Number.isInteger(n) && n >= 1 && n <= 8 ? n : NaN;
+  }
+
   async function resolveQaQcForMachine(machine, opts = {}) {
-    const session =
-      opts.session ||
-      (opts.tank_id != null
-        ? await getOpenSession(machine.id, Number(opts.tank_id))
-        : await getOpenSession(machine.id));
+    if (!machine || machine.id == null) {
+      return qaQcTargetError(403, 'forbidden', 'Machine is required.');
+    }
+    const alertId = optionalPositiveInt(opts.alert_id != null ? opts.alert_id : opts.alertId);
+    const sessionId = optionalPositiveInt(opts.session_id != null ? opts.session_id : opts.sessionId);
+    const tankId = optionalPositiveInt(opts.tank_id != null ? opts.tank_id : opts.tankId);
+    const pieceNumber = optionalPieceNumber(
+      opts.piece_number != null ? opts.piece_number : opts.pieceNumber
+    );
+    if (Number.isNaN(alertId) || Number.isNaN(sessionId) || Number.isNaN(tankId) || Number.isNaN(pieceNumber)) {
+      return qaQcTargetError(400, 'invalid_qa_qc_target', 'QA/QC target identifiers are invalid.');
+    }
+    const tankNumber = opts.tank_number || opts.tankNumber ? normalizeTankNumber(opts.tank_number || opts.tankNumber) : '';
+    const resolvedBy = opts.resolved_by || opts.resolvedBy || 'kiosk';
+    const resolutionNote = opts.resolution_note || opts.notes || null;
+
+    const finishResolve = (alertRow) =>
+      resolveAlertById(alertRow.id, resolvedBy, {
+        resolution_note: resolutionNote,
+        machineId: machine.id,
+      });
+
+    if (alertId) {
+      const { rows } = await pool.query(`SELECT * FROM alert_events WHERE id = $1`, [alertId]);
+      const alert = rows[0];
+      if (!alert || String(alert.alert_type) !== 'qa_qc') {
+        return qaQcTargetError(404, 'not_found', 'QA/QC alert not found.');
+      }
+      if (alert.machine_id == null || Number(alert.machine_id) !== Number(machine.id)) {
+        return qaQcTargetError(403, 'forbidden', 'That QA/QC alert does not belong to this machine.');
+      }
+      if (tankId && Number(alert.tank_id) !== tankId) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'QA/QC alert does not match the selected tank.');
+      }
+      if (pieceNumber && Number(alert.piece_number || 1) !== pieceNumber) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'QA/QC alert does not match the selected piece.');
+      }
+      if (sessionId && Number(alert.session_id) !== sessionId) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'QA/QC alert does not match the selected session.');
+      }
+      if (tankNumber) {
+        const tankRes = await pool.query(`SELECT tank_number FROM tanks WHERE id = $1`, [alert.tank_id]);
+        if (!tankRes.rows[0] || normalizeTankNumber(tankRes.rows[0].tank_number) !== tankNumber) {
+          return qaQcTargetError(409, 'qa_qc_target_mismatch', 'QA/QC alert does not match the selected tank.');
+        }
+      }
+      if (alert.session_id) {
+        const linked = await getSessionById(alert.session_id);
+        if (!linked || Number(linked.machine_id) !== Number(machine.id)) {
+          return qaQcTargetError(403, 'forbidden', 'That QA/QC session does not belong to this machine.');
+        }
+        if (Number(linked.tank_id) !== Number(alert.tank_id)) {
+          return qaQcTargetError(409, 'qa_qc_target_mismatch', 'QA/QC alert does not match its session.');
+        }
+      }
+      if (String(alert.status) !== 'open') {
+        return qaQcTargetError(409, 'already_resolved', 'Alert is already resolved.');
+      }
+      return finishResolve(alert);
+    }
+
+    let session = null;
+    if (sessionId) {
+      session = await getSessionById(sessionId);
+      if (!session || Number(session.machine_id) !== Number(machine.id)) {
+        return qaQcTargetError(409, 'invalid_qa_qc_target', 'QA/QC target session was not found on this machine.');
+      }
+      if (!['running', 'stopped'].includes(String(session.status || '').toLowerCase())) {
+        return qaQcTargetError(409, 'no_session', 'No open QA/QC issue for this piece.');
+      }
+      if (tankId && Number(session.tank_id) !== tankId) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'Session does not match the selected tank.');
+      }
+      if (pieceNumber && Number(session.piece_number || 1) !== pieceNumber) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'Session does not match the selected piece.');
+      }
+      if (tankNumber && normalizeTankNumber(session.tank_number) !== tankNumber) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'Session does not match the selected tank.');
+      }
+    } else if (tankId || tankNumber) {
+      let resolvedTankId = tankId;
+      if (tankNumber) {
+        const tankRes = await pool.query(
+          `SELECT id, tank_number FROM tanks WHERE UPPER(TRIM(tank_number)) = $1 LIMIT 1`,
+          [tankNumber]
+        );
+        if (!tankRes.rows[0]) {
+          return qaQcTargetError(409, 'invalid_qa_qc_target', 'QA/QC target tank was not found.');
+        }
+        if (resolvedTankId && Number(tankRes.rows[0].id) !== resolvedTankId) {
+          return qaQcTargetError(409, 'qa_qc_target_mismatch', 'Tank identifiers do not match.');
+        }
+        resolvedTankId = Number(tankRes.rows[0].id);
+      }
+      const openRows = await getOpenSessionsForMachine(machine.id);
+      let matches = openRows.filter((r) => Number(r.tank_id) === Number(resolvedTankId));
+      if (pieceNumber) {
+        matches = matches.filter((r) => Number(r.piece_number || 1) === pieceNumber);
+      } else if (matches.length > 1) {
+        return qaQcTargetError(
+          409,
+          'ambiguous_qa_qc_target',
+          'Select the piece before resolving QA/QC.'
+        );
+      }
+      const productionMatches = matches.filter(
+        (r) => String(r.activity_code || '').toUpperCase() !== 'DOME_INSTALL'
+      );
+      const chosen = productionMatches.length ? productionMatches : matches;
+      if (chosen.length > 1) {
+        const qaMatches = chosen.filter((r) => isQaQcStopReason(r.stop_reason));
+        if (qaMatches.length === 1) session = qaMatches[0];
+        else {
+          return qaQcTargetError(
+            409,
+            'ambiguous_qa_qc_target',
+            'More than one open session matches this QA/QC target.'
+          );
+        }
+      } else {
+        session = chosen[0] || null;
+      }
+      if (!session) {
+        return qaQcTargetError(409, 'no_session', 'No open QA/QC issue for this piece.');
+      }
+    } else if (opts.session) {
+      session = opts.session;
+      if (session.machine_id != null && Number(session.machine_id) !== Number(machine.id)) {
+        return qaQcTargetError(403, 'forbidden', 'That session does not belong to this machine.');
+      }
+      if (opts.require_explicit_target) {
+        return qaQcTargetError(409, 'need_qa_qc_target', 'Select the tank and piece before resolving QA/QC.');
+      }
+    } else if (opts.require_explicit_target) {
+      return qaQcTargetError(409, 'need_qa_qc_target', 'Select the tank and piece before resolving QA/QC.');
+    } else if (opts.explicit_target) {
+      return qaQcTargetError(409, 'invalid_qa_qc_target', 'Select the tank and piece before resolving QA/QC.');
+    } else {
+      const openRows = await getOpenSessionsForMachine(machine.id);
+      if (openRows.length > 1 && opts.allow_legacy_selection !== true && !opts.session) {
+        const selected = await getOpenSession(machine.id);
+        if (!selected) {
+          return qaQcTargetError(
+            409,
+            'ambiguous_qa_qc_target',
+            'Select the tank and piece before resolving QA/QC.'
+          );
+        }
+        session = selected;
+      } else {
+        session = opts.session || (await getOpenSession(machine.id));
+      }
+    }
+
     if (!session) {
-      return {
-        ok: false,
-        status: 409,
-        body: { ok: false, error: 'no_session', message: 'No open QA/QC issue for this piece.' },
-      };
+      return qaQcTargetError(409, 'no_session', 'No open QA/QC issue for this piece.');
     }
-    const pieceNumber = Number(session.piece_number) || 1;
-    const open = await findOpenQaQcAlert(session.tank_id, pieceNumber);
+    if (session.machine_id != null && Number(session.machine_id) !== Number(machine.id)) {
+      return qaQcTargetError(403, 'forbidden', 'That session does not belong to this machine.');
+    }
+    const resolvedPiece = pieceNumber || Number(session.piece_number) || 1;
+    const open = await findOpenQaQcAlert(session.tank_id, resolvedPiece);
     if (!open) {
-      return {
-        ok: false,
-        status: 409,
-        body: {
-          ok: false,
-          error: 'no_open_qa_qc',
-          message: 'No open QA/QC issue for this piece.',
-        },
-      };
+      return qaQcTargetError(409, 'no_open_qa_qc', 'No open QA/QC issue for this piece.');
     }
-    return resolveAlertById(open.id, opts.resolved_by || opts.resolvedBy || 'kiosk', {
-      resolution_note: opts.resolution_note || opts.notes || null,
-    });
+    if (open.machine_id != null && Number(open.machine_id) !== Number(machine.id)) {
+      return qaQcTargetError(403, 'forbidden', 'That QA/QC alert does not belong to this machine.');
+    }
+    if (open.session_id != null && Number(open.session_id) !== Number(session.id)) {
+      const linked = await getSessionById(open.session_id);
+      if (!linked || Number(linked.machine_id) !== Number(machine.id)) {
+        return qaQcTargetError(403, 'forbidden', 'That QA/QC session does not belong to this machine.');
+      }
+      if (Number(linked.tank_id) !== Number(session.tank_id) || Number(linked.piece_number || 1) !== resolvedPiece) {
+        return qaQcTargetError(409, 'qa_qc_target_mismatch', 'Open QA/QC alert does not match the selected piece.');
+      }
+      return finishResolve(open);
+    }
+    return finishResolve(open);
   }
 
   async function fetchProductionHistory(filters = {}) {
@@ -4759,6 +5051,9 @@ function createPhase1ProductionLogic(deps) {
     const row = await getSessionById(sessionId);
     if (!row) return null;
     const labor = await computeSessionLaborForRow(row);
+    if (!Array.isArray(row._pauses)) {
+      await attachPausesToSessions([row]);
+    }
     return {
       id: Number(row.id),
       team_id: Number(row.team_id),
@@ -5237,6 +5532,11 @@ function createPhase1ProductionLogic(deps) {
     fetchAlertHistory,
     formatElapsedDisplay,
     sessionElapsedMs,
+    sessionWallElapsedMs,
+    sessionProductiveElapsedMs,
+    sessionDurationBreakdown,
+    sessionQaQcPauseMs,
+    attachPausesToSessions,
     sessionStatusLabelFromRow,
     snapshotSessionTeamMembers,
     backfillOpenSessionTeamMembers,

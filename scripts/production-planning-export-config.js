@@ -1,0 +1,127 @@
+'use strict';
+
+const path = require('path');
+
+const DEFAULTS = Object.freeze({
+  automaticExportEnabled: false,
+  frequency: 'daily', // daily | weekly
+  localTime: '23:00',
+  timezone: 'America/Chicago',
+  weeklyDay: 'Sunday',
+  destination: 'local',
+  scope: 'hybrid_snapshot', // proposed nightly default; automatic export remains disabled
+  recentCompletedDays: 30,
+  writeDated: true,
+  writeLatest: true,
+  latestFilename: 'production-planning-latest.csv',
+  datedFilenamePattern: 'history/production-planning-YYYY-MM-DD.csv',
+  historyDirName: 'history',
+  maxAttempts: 3,
+  initialBackoffMs: 1000,
+  lockTtlMs: 15 * 60 * 1000,
+  metadataDir: null, // set at runtime
+  localDirectory: null, // set at runtime
+});
+
+function parseBool(v, fallback) {
+  if (v == null || v === '') return fallback;
+  const s = String(v).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(s)) return true;
+  if (['0', 'false', 'no', 'off'].includes(s)) return false;
+  return fallback;
+}
+
+function isHhMm(v) {
+  return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(v || ''));
+}
+
+function normalizeWeeklyDay(v) {
+  const s = String(v || 'Sunday').trim().toLowerCase();
+  const map = {
+    sunday: 'Sunday',
+    monday: 'Monday',
+    tuesday: 'Tuesday',
+    wednesday: 'Wednesday',
+    thursday: 'Thursday',
+    friday: 'Friday',
+    saturday: 'Saturday',
+  };
+  return map[s] || null;
+}
+
+function loadPlanningExportConfig(overrides = {}) {
+  const cwd = process.cwd();
+  const defaultMeta = path.join(process.env.TEMP || process.env.TMP || path.join(cwd, 'tmp-exports'), 'planning-export-jobs');
+  const defaultOut = path.join(process.env.TEMP || process.env.TMP || path.join(cwd, 'tmp-exports'), 'planning-export');
+
+  const cfg = {
+    ...DEFAULTS,
+    metadataDir: process.env.PLANNING_EXPORT_META_DIR || defaultMeta,
+    localDirectory: process.env.PLANNING_EXPORT_LOCAL_DIR || defaultOut,
+    automaticExportEnabled: parseBool(process.env.PLANNING_EXPORT_AUTO_ENABLED, DEFAULTS.automaticExportEnabled),
+    frequency: String(process.env.PLANNING_EXPORT_FREQUENCY || DEFAULTS.frequency).trim().toLowerCase(),
+    localTime: String(process.env.PLANNING_EXPORT_LOCAL_TIME || DEFAULTS.localTime).trim(),
+    timezone: String(process.env.PLANNING_EXPORT_TIMEZONE || DEFAULTS.timezone).trim() || 'America/Chicago',
+    weeklyDay: normalizeWeeklyDay(process.env.PLANNING_EXPORT_WEEKLY_DAY || DEFAULTS.weeklyDay),
+    destination: String(process.env.PLANNING_EXPORT_DESTINATION || DEFAULTS.destination).trim().toLowerCase(),
+    scope: String(process.env.PLANNING_EXPORT_SCOPE || DEFAULTS.scope).trim().toLowerCase(),
+    recentCompletedDays: Number(process.env.PLANNING_EXPORT_RECENT_DAYS || DEFAULTS.recentCompletedDays),
+    writeDated: parseBool(process.env.PLANNING_EXPORT_WRITE_DATED, DEFAULTS.writeDated),
+    writeLatest: parseBool(process.env.PLANNING_EXPORT_WRITE_LATEST, DEFAULTS.writeLatest),
+    latestFilename: String(process.env.PLANNING_EXPORT_LATEST_FILENAME || DEFAULTS.latestFilename).trim(),
+    maxAttempts: Number(process.env.PLANNING_EXPORT_MAX_ATTEMPTS || DEFAULTS.maxAttempts),
+    initialBackoffMs: Number(process.env.PLANNING_EXPORT_BACKOFF_MS || DEFAULTS.initialBackoffMs),
+    lockTtlMs: Number(process.env.PLANNING_EXPORT_LOCK_TTL_MS || DEFAULTS.lockTtlMs),
+    ...overrides,
+  };
+
+  if (!['daily', 'weekly'].includes(cfg.frequency)) {
+    const err = new Error('frequency must be daily or weekly');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  if (!isHhMm(cfg.localTime)) {
+    const err = new Error('localTime must be HH:MM (24-hour)');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  if (!cfg.weeklyDay) {
+    const err = new Error('weeklyDay must be a weekday name');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  if (!['local', 'sharepoint'].includes(cfg.destination)) {
+    const err = new Error('destination must be local or sharepoint');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  if (!['date_range', 'active_snapshot', 'recently_completed', 'hybrid_snapshot'].includes(cfg.scope)) {
+    const err = new Error('scope must be date_range, active_snapshot, recently_completed, or hybrid_snapshot');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  if (!Number.isFinite(cfg.recentCompletedDays) || cfg.recentCompletedDays < 0) {
+    const err = new Error('recentCompletedDays must be >= 0');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  if (!Number.isFinite(cfg.maxAttempts) || cfg.maxAttempts < 1 || cfg.maxAttempts > 10) {
+    const err = new Error('maxAttempts must be 1..10');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+
+  return cfg;
+}
+
+module.exports = {
+  DEFAULTS,
+  loadPlanningExportConfig,
+};
