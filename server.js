@@ -16,6 +16,9 @@ const {
 } = require('./scripts/production-report-pdf');
 const { createTankLaborRangeReport } = require('./scripts/tank-labor-range-report');
 const { createProductionPlanningExport } = require('./scripts/production-planning-export');
+const { createProductionPlanningPieceExport } = require('./scripts/production-planning-piece-export');
+const { createProductionPlanningPauseExport } = require('./scripts/production-planning-pause-export');
+const { createProductionPlanningReworkExport } = require('./scripts/production-planning-rework-export');
 const canonFabLabor = require('./scripts/canonical-fab-labor');
 const {
   tankReportBaseName,
@@ -5023,6 +5026,9 @@ const tankLaborRange = createTankLaborRangeReport(pool, {
   parseLocalDate,
 });
 let planningExport = null;
+let planningPieceExport = null;
+let planningPauseExport = null;
+let planningReworkExport = null;
 
 // Heal any tanks whose persistent rework_required was wiped to paused by End Shift.
 void dbReady
@@ -5125,6 +5131,18 @@ planningExport = createProductionPlanningExport(pool, {
   nowIso,
   longSessionThresholdHours: 48,
   staleOpenSessionThresholdHours: 48,
+});
+planningPieceExport = createProductionPlanningPieceExport(pool, {
+  planningExport,
+  nowIso,
+});
+planningPauseExport = createProductionPlanningPauseExport(pool, {
+  planningExport,
+  nowIso,
+});
+planningReworkExport = createProductionPlanningReworkExport(pool, {
+  planningExport,
+  nowIso,
 });
 const { createPhase3Bulkhead } = require('./scripts/phase3-bulkhead');
 const phase3Bulkhead = createPhase3Bulkhead(pool, {
@@ -6032,18 +6050,27 @@ async function handleWindingScanAction(machine, body) {
 
   // Legacy: tank/phase require a day team assignment.
   // Simplified FAB: tank entry does NOT require a team barcode / assignment.
-  // Simplified FAB Tank Complete also does not require a current-day team assignment.
-  // Internal FAB assignment is day-scoped, so a tank left Ready for Tank Complete
-  // (or finished after the assignment day rolled over) must still release without a team scan.
+  // Simplified FAB Piece Complete and Tank Complete also do not require a current-day
+  // team assignment. Internal FAB assignment is day-scoped, so a tank that started under
+  // Phase-Based FAB (or whose assignment day rolled over) must still complete pieces and
+  // release without a team scan. Simplified FAB rejects Team barcodes, so need_team here
+  // would be a dead-end for operators.
+  // Correction / Dome Install may continue an open card without a day assignment; if a
+  // brand-new session must be started, ensure the internal FAB team (never a scanned Team).
   if ((parsed.type === 'tank' || parsed.type === 'phase') && !assignment) {
-    const simplifiedTankComplete =
+    const ph = parsed.type === 'phase' ? phase1.resolvePhase(parsed.value) : null;
+    const simplifiedTankEntry = fabSimplified && parsed.type === 'tank';
+    const simplifiedCompleteWithoutTeam =
+      fabSimplified && parsed.type === 'phase' && ph && (ph.piece_complete || ph.completes);
+    const simplifiedCardPhaseWithoutDayTeam =
       fabSimplified &&
       parsed.type === 'phase' &&
-      (() => {
-        const ph = phase1.resolvePhase(parsed.value);
-        return Boolean(ph && (ph.code === 'TANK_COMPLETE' || ph.code === 'PART_COMPLETE'));
-      })();
-    if (!(fabSimplified && parsed.type === 'tank') && !simplifiedTankComplete) {
+      ph &&
+      (ph.code === 'CORRECTIONS' || ph.code === 'DOME_INSTALL');
+    if (simplifiedCardPhaseWithoutDayTeam) {
+      const internal = await fabEmployees.ensureInternalFabTeam(machine);
+      assignment = await phase1.assignTeamToMachine(machine.id, internal);
+    } else if (!simplifiedTankEntry && !simplifiedCompleteWithoutTeam) {
       return { ok: false, status: 409, body: { ok: false, error: 'need_team', message: NEED_TEAM_MESSAGE } };
     }
   }
@@ -12190,6 +12217,163 @@ app.get('/api/manager/production-planning-export.csv', async (req, res) => {
       ok: false,
       error: 'server_error',
       message: 'Could not export Production Planning CSV.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-piece-export', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningPieceExport.buildReport({ startDate: start, endDate: end, scope });
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error('[production-planning-piece-export]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not build FAB piece-level Production Planning export.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-piece-export.csv', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningPieceExport.buildReport({ startDate: start, endDate: end, scope });
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const body = planningPieceExport.buildCsv(result.body);
+    const stamp = end || start || localDateString();
+    const name = `production-planning-pieces-${stamp}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    return res.send(body);
+  } catch (err) {
+    console.error('[production-planning-piece-export csv]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not export FAB piece-level Production Planning CSV.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-pause-export', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningPauseExport.buildReport({ startDate: start, endDate: end, scope });
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error('[production-planning-pause-export]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not build pause details export.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-pause-export.csv', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningPauseExport.buildReport({ startDate: start, endDate: end, scope });
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const body = planningPauseExport.buildCsv(result.body);
+    const stamp = end || start || localDateString();
+    const name = `production-planning-pauses-${stamp}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    return res.send(body);
+  } catch (err) {
+    console.error('[production-planning-pause-export csv]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not export pause details CSV.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-rework-export', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningReworkExport.buildReport({ startDate: start, endDate: end, scope });
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error('[production-planning-rework-export]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not build worker rework labor export.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-rework-export.csv', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningReworkExport.buildReport({ startDate: start, endDate: end, scope });
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const body = planningReworkExport.buildCsv(result.body);
+    const stamp = end || start || localDateString();
+    const name = `production-planning-rework-${stamp}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    return res.send(body);
+  } catch (err) {
+    console.error('[production-planning-rework-export csv]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not export worker rework labor CSV.',
+    });
+  }
+});
+
+app.get('/api/manager/production-planning-rework-summary.csv', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningReworkExport.buildReport({ startDate: start, endDate: end, scope });
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const body = planningReworkExport.buildSummaryCsv(result.body);
+    const stamp = end || start || localDateString();
+    const name = `production-planning-rework-summary-${stamp}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    return res.send(body);
+  } catch (err) {
+    console.error('[production-planning-rework-summary csv]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not export unique rework labor summary CSV.',
     });
   }
 });

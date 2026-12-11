@@ -284,6 +284,10 @@
             <button id="btnPlanningExportThisMonth" class="btn btn-sm" type="button">This Month</button>
             <button id="btnPlanningExportLastMonth" class="btn btn-sm" type="button">Last Month</button>
             <button id="btnPlanningExportCsv" class="btn btn-sm btn-primary" type="button">Export CSV</button>
+            <button id="btnPlanningPieceExportCsv" class="btn btn-sm" type="button">Export FAB Piece Details CSV</button>
+            <button id="btnPlanningPauseExportCsv" class="btn btn-sm" type="button">Export Pause Details CSV</button>
+            <button id="btnPlanningReworkExportCsv" class="btn btn-sm" type="button">Export Worker Rework Labor CSV</button>
+            <button id="btnPlanningReworkSummaryCsv" class="btn btn-sm" type="button">Export Unique Rework Labor CSV</button>
           </div>
         </div>
         <div class="card-body">
@@ -299,6 +303,19 @@
           </div>
           <p class="muted" id="planningExportHint" style="margin-top: 10px">
             Includes production status, completion dates, labor hours, and associated QA/QC notes. Uses America/Chicago business-date boundaries. Date range includes active tanks plus tanks with relevant production activity in the selected range.
+          </p>
+          <p class="muted" id="planningPieceExportHint" style="margin-top: 8px">
+            Exports one row per fabrication piece, including status, production hours, labor hours, and QA/QC information.
+            Piece labor is attributed to individual pieces and may overlap. Use the tank-level report for unique labor totals.
+          </p>
+          <p class="muted" id="planningPauseExportHint" style="margin-top: 8px">
+            Exports recorded production interruptions, including pause reasons, affected pieces, start and end times, and pause durations.
+            Pause duration is not employee labor time. Incomplete historical durations are left blank.
+          </p>
+          <p class="muted" id="planningReworkExportHint" style="margin-top: 8px">
+            Exports recorded worker correction labor, excluding QA/QC waiting and inspection time.
+            Rework labor is already included in manufacturing labor totals. Do not add it to Total Labor Hours again.
+            Event-attributed rework hours may overlap across correction events. Use the unique rework labor summary for deduplicated totals.
           </p>
         </div>
       </section>
@@ -942,7 +959,7 @@
     <script src="/machine-dashboard.js?v=13"></script>
     <script src="/team-dashboard.js?v=7"></script>
     <script src="/alert-sound.js?v=session-1"></script>
-    <script src="/manager.js?v=44"></script>
+    <script src="/manager.js?v=47"></script>
     <script>
       document.addEventListener('DOMContentLoaded', () => {
         if (window.FactoryI18n) {

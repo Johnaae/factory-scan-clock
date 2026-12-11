@@ -25,6 +25,10 @@ scripts/test-*.js
 !scripts/test-production-planning-export-job.js
 !scripts/test-production-planning-export-infra.js
 !scripts/test-simplified-fab-tank-complete.js
+!scripts/test-simplified-fab-piece-complete.js
+!scripts/test-production-planning-piece-export.js
+!scripts/test-production-planning-pause-export.js
+!scripts/test-production-planning-rework-export.js
 scripts/debug-*.js
 scripts/check-*.js
 scripts/cleanup-*.js

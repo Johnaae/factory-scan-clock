@@ -446,18 +446,25 @@ const ok = (c, n, d) => {
       message: legacyTc.data && legacyTc.data.message,
     });
 
-    // Simplified non-complete phase still requires assignment when none exists
+    // Simplified FAB rejects Team barcodes, so card actions must not dead-end on need_team.
+    // Manufacturing phase barcodes remain blocked; Correction may continue without a day team.
     await clearAssignment(m1.id);
     const phaseBlocked = await scan(K1, m1, {
       action: 'scan',
-      barcode: 'PHASE:CORRECTIONS',
+      barcode: 'PHASE:WIND',
       tank_id: t9.id,
       pending: { tank: t9.tank_number, piece: 2 },
     });
-    ok(phaseBlocked.status === 409 && phaseBlocked.data && phaseBlocked.data.error === 'need_team', 'Simplified non-complete phase still requires team assignment when absent', {
-      status: phaseBlocked.status,
-      error: phaseBlocked.data && phaseBlocked.data.error,
-    });
+    ok(
+      phaseBlocked.status === 409 &&
+        phaseBlocked.data &&
+        (phaseBlocked.data.error === 'need_team' || phaseBlocked.data.error === 'fab_simplified_no_phase'),
+      'Simplified non-complete manufacturing phase still blocked without day team',
+      {
+        status: phaseBlocked.status,
+        error: phaseBlocked.data && phaseBlocked.data.error,
+      }
+    );
   } catch (err) {
     ok(false, 'harness error', { message: err.message, stack: String(err.stack).slice(0, 500) });
   } finally {

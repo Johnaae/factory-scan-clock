@@ -3623,6 +3623,13 @@ const planningExportStart = document.getElementById('planningExportStart');
 const planningExportEnd = document.getElementById('planningExportEnd');
 const planningExportHint = document.getElementById('planningExportHint');
 const btnPlanningExportCsv = document.getElementById('btnPlanningExportCsv');
+const btnPlanningPieceExportCsv = document.getElementById('btnPlanningPieceExportCsv');
+const planningPieceExportHint = document.getElementById('planningPieceExportHint');
+const btnPlanningPauseExportCsv = document.getElementById('btnPlanningPauseExportCsv');
+const planningPauseExportHint = document.getElementById('planningPauseExportHint');
+const btnPlanningReworkExportCsv = document.getElementById('btnPlanningReworkExportCsv');
+const btnPlanningReworkSummaryCsv = document.getElementById('btnPlanningReworkSummaryCsv');
+const planningReworkExportHint = document.getElementById('planningReworkExportHint');
 const btnPlanningExportThisWeek = document.getElementById('btnPlanningExportThisWeek');
 const btnPlanningExportThisMonth = document.getElementById('btnPlanningExportThisMonth');
 const btnPlanningExportLastMonth = document.getElementById('btnPlanningExportLastMonth');
@@ -4066,7 +4073,203 @@ if (btnTankLaborLastMonth) {
 }
 if (tankLaborStart) tankLaborStart.addEventListener('change', () => void loadTankLaborReport());
 if (tankLaborEnd) tankLaborEnd.addEventListener('change', () => void loadTankLaborReport());
+async function exportProductionPlanningPieceCsv() {
+  const start = planningExportStart && planningExportStart.value ? planningExportStart.value : todayLocalDateInput();
+  const end = planningExportEnd && planningExportEnd.value ? planningExportEnd.value : start;
+  if (planningExportStart && !planningExportStart.value) planningExportStart.value = start;
+  if (planningExportEnd && !planningExportEnd.value) planningExportEnd.value = end;
+  const setPieceHint = (message, isError) => {
+    if (!planningPieceExportHint) return;
+    planningPieceExportHint.textContent = message || '';
+    planningPieceExportHint.classList.remove('is-error');
+    if (isError) planningPieceExportHint.classList.add('is-error');
+  };
+  if (end < start) {
+    setPieceHint('End date must be greater than or equal to start date.', true);
+    return;
+  }
+  if (btnPlanningPieceExportCsv) {
+    btnPlanningPieceExportCsv.disabled = true;
+    btnPlanningPieceExportCsv.textContent = 'Exporting…';
+  }
+  setPieceHint('Preparing FAB piece CSV export…');
+  try {
+    const url = `/api/manager/production-planning-piece-export.csv?start=${encodeURIComponent(
+      start
+    )}&end=${encodeURIComponent(end)}&scope=date_range`;
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+      let message = 'Could not export FAB Piece Details CSV.';
+      try {
+        const data = await res.json();
+        if (data && data.message) message = String(data.message);
+      } catch (_err) {
+        // keep fallback
+      }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    const filename = `production-planning-pieces-${end || start}.csv`;
+    const csvText = await blob.text();
+    const dataLines = csvText.split(/\r?\n/).filter((line) => line.trim() !== '');
+    const href = URL.createObjectURL(new Blob([csvText], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(href);
+    if (dataLines.length <= 1) {
+      setPieceHint(`No piece rows for the selected range. Exported ${filename}`);
+    } else {
+      setPieceHint(`Exported ${filename}`);
+    }
+  } catch (err) {
+    setPieceHint((err && err.message) || 'Could not export FAB Piece Details CSV.', true);
+  } finally {
+    if (btnPlanningPieceExportCsv) {
+      btnPlanningPieceExportCsv.disabled = false;
+      btnPlanningPieceExportCsv.textContent = 'Export FAB Piece Details CSV';
+    }
+  }
+}
+
+async function exportProductionPlanningPauseCsv() {
+  const start = planningExportStart && planningExportStart.value ? planningExportStart.value : todayLocalDateInput();
+  const end = planningExportEnd && planningExportEnd.value ? planningExportEnd.value : start;
+  if (planningExportStart && !planningExportStart.value) planningExportStart.value = start;
+  if (planningExportEnd && !planningExportEnd.value) planningExportEnd.value = end;
+  const setPauseHint = (message, isError) => {
+    if (!planningPauseExportHint) return;
+    planningPauseExportHint.textContent = message || '';
+    planningPauseExportHint.classList.remove('is-error');
+    if (isError) planningPauseExportHint.classList.add('is-error');
+  };
+  if (end < start) {
+    setPauseHint('End date must be greater than or equal to start date.', true);
+    return;
+  }
+  if (btnPlanningPauseExportCsv) {
+    btnPlanningPauseExportCsv.disabled = true;
+    btnPlanningPauseExportCsv.textContent = 'Exporting…';
+  }
+  setPauseHint('Preparing pause details CSV export…');
+  try {
+    const url = `/api/manager/production-planning-pause-export.csv?start=${encodeURIComponent(
+      start
+    )}&end=${encodeURIComponent(end)}&scope=date_range`;
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+      let message = 'Could not export Pause Details CSV.';
+      try {
+        const data = await res.json();
+        if (data && data.message) message = String(data.message);
+      } catch (_err) {
+        // keep fallback
+      }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    const filename = `production-planning-pauses-${end || start}.csv`;
+    const csvText = await blob.text();
+    const dataLines = csvText.split(/\r?\n/).filter((line) => line.trim() !== '');
+    const href = URL.createObjectURL(new Blob([csvText], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(href);
+    if (dataLines.length <= 1) {
+      setPauseHint(`No pause rows for the selected range. Exported ${filename}`);
+    } else {
+      setPauseHint(`Exported ${filename}`);
+    }
+  } catch (err) {
+    setPauseHint((err && err.message) || 'Could not export Pause Details CSV.', true);
+  } finally {
+    if (btnPlanningPauseExportCsv) {
+      btnPlanningPauseExportCsv.disabled = false;
+      btnPlanningPauseExportCsv.textContent = 'Export Pause Details CSV';
+    }
+  }
+}
+
+async function exportProductionPlanningReworkCsv(kind) {
+  const summary = kind === 'summary';
+  const start = planningExportStart && planningExportStart.value ? planningExportStart.value : todayLocalDateInput();
+  const end = planningExportEnd && planningExportEnd.value ? planningExportEnd.value : start;
+  if (planningExportStart && !planningExportStart.value) planningExportStart.value = start;
+  if (planningExportEnd && !planningExportEnd.value) planningExportEnd.value = end;
+  const button = summary ? btnPlanningReworkSummaryCsv : btnPlanningReworkExportCsv;
+  const idleLabel = summary ? 'Export Unique Rework Labor CSV' : 'Export Worker Rework Labor CSV';
+  const setReworkHint = (message, isError) => {
+    if (!planningReworkExportHint) return;
+    planningReworkExportHint.textContent = message || '';
+    planningReworkExportHint.classList.remove('is-error');
+    if (isError) planningReworkExportHint.classList.add('is-error');
+  };
+  if (end < start) {
+    setReworkHint('End date must be greater than or equal to start date.', true);
+    return;
+  }
+  if (button) {
+    button.disabled = true;
+    button.textContent = 'Exporting…';
+  }
+  setReworkHint(summary ? 'Preparing unique rework labor summary…' : 'Preparing worker rework labor CSV export…');
+  try {
+    const path = summary
+      ? '/api/manager/production-planning-rework-summary.csv'
+      : '/api/manager/production-planning-rework-export.csv';
+    const url = `${path}?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&scope=date_range`;
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) {
+      let message = summary ? 'Could not export unique rework labor CSV.' : 'Could not export Worker Rework Labor CSV.';
+      try {
+        const data = await res.json();
+        if (data && data.message) message = String(data.message);
+      } catch (_err) {
+        // keep fallback
+      }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    const filename = summary
+      ? `production-planning-rework-summary-${end || start}.csv`
+      : `production-planning-rework-${end || start}.csv`;
+    const csvText = await blob.text();
+    const dataLines = csvText.split(/\r?\n/).filter((line) => line.trim() !== '');
+    const href = URL.createObjectURL(new Blob([csvText], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(href);
+    if (dataLines.length <= 1) {
+      setReworkHint(`No recorded worker correction labor for the selected range. Exported ${filename}`);
+    } else {
+      setReworkHint(`Exported ${filename}`);
+    }
+  } catch (err) {
+    setReworkHint((err && err.message) || 'Could not export Worker Rework Labor CSV.', true);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = idleLabel;
+    }
+  }
+}
+
 if (btnPlanningExportCsv) btnPlanningExportCsv.addEventListener('click', () => void exportProductionPlanningCsv());
+if (btnPlanningPauseExportCsv) btnPlanningPauseExportCsv.addEventListener('click', () => void exportProductionPlanningPauseCsv());
+if (btnPlanningPieceExportCsv) btnPlanningPieceExportCsv.addEventListener('click', () => void exportProductionPlanningPieceCsv());
+if (btnPlanningReworkExportCsv) btnPlanningReworkExportCsv.addEventListener('click', () => void exportProductionPlanningReworkCsv('events'));
+if (btnPlanningReworkSummaryCsv) btnPlanningReworkSummaryCsv.addEventListener('click', () => void exportProductionPlanningReworkCsv('summary'));
 if (btnPlanningExportThisWeek) {
   btnPlanningExportThisWeek.addEventListener('click', () => {
     const b = weekBoundsLocalSun();
