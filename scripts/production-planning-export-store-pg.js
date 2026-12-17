@@ -17,22 +17,38 @@ function mapJob(row) {
     job_id: row.job_id,
     trigger_type: row.trigger_type,
     scheduled_execution_key: row.scheduled_execution_key,
+    occurrence_base: row.occurrence_base || null,
+    schedule_type: row.schedule_type || null,
+    scheduled_local: row.scheduled_local || null,
     request_id: row.request_id,
     scheduled_for: row.scheduled_for,
     started_at: row.started_at ? new Date(row.started_at).toISOString() : null,
     finished_at: row.finished_at ? new Date(row.finished_at).toISOString() : null,
+    snapshot_as_of: row.snapshot_as_of ? new Date(row.snapshot_as_of).toISOString() : null,
     export_scope: row.export_scope,
+    export_format: row.export_format || null,
     start_date: row.start_date,
     end_date: row.end_date,
     destination_provider: row.destination_provider,
+    destination_identity: row.destination_identity || null,
     output_filename: row.output_filename,
     output_path: row.output_path,
     latest_filename: row.latest_filename,
     latest_path: row.latest_path,
+    history_dir: row.history_dir || null,
     row_count: row.row_count,
+    eligible_tank_count: row.eligible_tank_count != null ? Number(row.eligible_tank_count) : null,
+    piece_count: row.piece_count != null ? Number(row.piece_count) : null,
+    pause_event_count: row.pause_event_count != null ? Number(row.pause_event_count) : null,
+    rework_event_count: row.rework_event_count != null ? Number(row.rework_event_count) : null,
+    package_file_count: row.package_file_count != null ? Number(row.package_file_count) : null,
+    file_names: row.file_names || null,
+    file_sizes: row.file_sizes || null,
+    file_hashes: row.file_hashes || null,
     file_size_bytes: row.file_size_bytes != null ? Number(row.file_size_bytes) : null,
     sha256: row.sha256,
     latest_sha256: row.latest_sha256,
+    publication_verified: row.publication_verified == null ? null : !!row.publication_verified,
     duration_ms: row.duration_ms != null ? Number(row.duration_ms) : null,
     attempt_count: Number(row.attempt_count) || 0,
     max_attempts: Number(row.max_attempts) || 3,
@@ -41,6 +57,14 @@ function mapJob(row) {
     dated_delivered: !!row.dated_delivered,
     latest_delivered: !!row.latest_delivered,
     error_message: row.error_message,
+    error_code: row.error_code || null,
+    error_category: row.error_category || null,
+    error_disposition: row.error_disposition || null,
+    next_eligible_retry_at: row.next_eligible_retry_at
+      ? new Date(row.next_eligible_retry_at).toISOString()
+      : null,
+    recovered_from_job_id: row.recovered_from_job_id || null,
+    missed_recovery: !!row.missed_recovery,
     initiated_by: row.initiated_by,
     dry_run: !!row.dry_run,
     lock_owner: row.lock_owner,
@@ -52,7 +76,7 @@ function mapJob(row) {
 
 function mapSettings(row) {
   if (!row) return { ...SETTINGS_DEFAULTS, updated_at: null, updated_by: null, update_reason: null, update_audit: null };
-  return {
+  const mapped = {
     automatic_export_enabled: !!row.automatic_export_enabled,
     frequency: row.frequency,
     local_time: row.local_time,
@@ -64,11 +88,23 @@ function mapSettings(row) {
     dated_file_enabled: !!row.dated_file_enabled,
     latest_file_enabled: !!row.latest_file_enabled,
     max_retry_attempts: Number(row.max_retry_attempts),
+    daily_export_enabled:
+      row.daily_export_enabled != null ? !!row.daily_export_enabled : SETTINGS_DEFAULTS.daily_export_enabled,
+    daily_export_time: row.daily_export_time || row.local_time || SETTINGS_DEFAULTS.daily_export_time,
+    weekly_export_enabled:
+      row.weekly_export_enabled != null ? !!row.weekly_export_enabled : SETTINGS_DEFAULTS.weekly_export_enabled,
+    weekly_export_time: row.weekly_export_time || row.local_time || SETTINGS_DEFAULTS.weekly_export_time,
+    // Absent export_format column/value preserves prior detailed package behavior.
+    export_format:
+      row.export_format != null && String(row.export_format).trim() !== ''
+        ? row.export_format
+        : 'detailed_csv_package',
     updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : null,
     updated_by: row.updated_by || null,
     update_reason: row.update_reason || null,
     update_audit: row.update_audit || null,
   };
+  return mapped;
 }
 
 function createPostgresMetadataStore(options = {}) {
@@ -119,10 +155,20 @@ function createPostgresMetadataStore(options = {}) {
       'output_path',
       'latest_filename',
       'latest_path',
+      'history_dir',
       'row_count',
+      'eligible_tank_count',
+      'piece_count',
+      'pause_event_count',
+      'rework_event_count',
+      'package_file_count',
+      'file_names',
+      'file_sizes',
+      'file_hashes',
       'file_size_bytes',
       'sha256',
       'latest_sha256',
+      'publication_verified',
       'duration_ms',
       'attempt_count',
       'status',
@@ -130,6 +176,18 @@ function createPostgresMetadataStore(options = {}) {
       'dated_delivered',
       'latest_delivered',
       'error_message',
+      'error_code',
+      'error_category',
+      'error_disposition',
+      'next_eligible_retry_at',
+      'snapshot_as_of',
+      'export_format',
+      'schedule_type',
+      'occurrence_base',
+      'scheduled_local',
+      'destination_identity',
+      'missed_recovery',
+      'recovered_from_job_id',
       'lock_owner',
       'lock_fence_token',
     ];
@@ -170,6 +228,111 @@ function createPostgresMetadataStore(options = {}) {
     return rows.map(mapJob);
   }
 
+  /**
+   * Phase 4.5 filtered query. When additive columns are absent, filters that
+   * reference them degrade gracefully via application-side filtering fallback.
+   */
+  async function queryJobs(filters = {}) {
+    const limit = Math.min(200, Math.max(1, Number(filters.limit) || 25));
+    const offset = Math.max(0, Number(filters.offset) || 0);
+    try {
+      const clauses = [];
+      const vals = [];
+      if (!filters.include_dry_run) {
+        clauses.push('dry_run = FALSE');
+      }
+      if (filters.status) {
+        const st = String(filters.status).toUpperCase();
+        vals.push(st === 'RETRYING' ? 'RETRY_PENDING' : st);
+        clauses.push(`status = $${vals.length}`);
+      }
+      if (filters.trigger_type) {
+        const t = String(filters.trigger_type).toUpperCase();
+        if (t === 'DAILY' || t === 'WEEKLY') {
+          clauses.push(`trigger_type = 'SCHEDULED'`);
+          vals.push(t.toLowerCase());
+          clauses.push(`schedule_type = $${vals.length}`);
+        } else {
+          vals.push(t);
+          clauses.push(`trigger_type = $${vals.length}`);
+        }
+      }
+      if (filters.export_format) {
+        vals.push(String(filters.export_format).toLowerCase());
+        clauses.push(`export_format = $${vals.length}`);
+      }
+      if (filters.destination_provider) {
+        vals.push(String(filters.destination_provider).toLowerCase());
+        clauses.push(`destination_provider = $${vals.length}`);
+      }
+      if (filters.from) {
+        vals.push(new Date(filters.from).toISOString());
+        clauses.push(`created_at >= $${vals.length}::timestamptz`);
+      }
+      if (filters.to) {
+        vals.push(new Date(filters.to).toISOString());
+        clauses.push(`created_at <= $${vals.length}::timestamptz`);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const countRes = await query(
+        `SELECT COUNT(*)::int AS n FROM production_planning_export_jobs ${where}`,
+        vals
+      );
+      const total = (countRes.rows[0] && countRes.rows[0].n) || 0;
+      vals.push(limit);
+      vals.push(offset);
+      const { rows } = await query(
+        `SELECT * FROM production_planning_export_jobs ${where}
+         ORDER BY created_at DESC LIMIT $${vals.length - 1} OFFSET $${vals.length}`,
+        vals
+      );
+      return { jobs: rows.map(mapJob), total, limit, offset, has_more: offset + limit < total };
+    } catch (_err) {
+      // Fallback: load recent jobs and filter in memory (pre-migration / mock).
+      const { rows } = await query(
+        `SELECT * FROM production_planning_export_jobs ORDER BY created_at DESC LIMIT 500`,
+        []
+      );
+      let jobs = rows.map(mapJob);
+      const { createFileMetadataStore } = require('./production-planning-export-store');
+      // Reuse file-store filter semantics via temporary in-memory filter:
+      const status = filters.status ? String(filters.status).toUpperCase() : null;
+      const trigger = filters.trigger_type ? String(filters.trigger_type).toUpperCase() : null;
+      const format = filters.export_format ? String(filters.export_format).toLowerCase() : null;
+      const dest = filters.destination_provider
+        ? String(filters.destination_provider).toLowerCase()
+        : null;
+      const fromMs = filters.from ? Date.parse(filters.from) : null;
+      const toMs = filters.to ? Date.parse(filters.to) : null;
+      jobs = jobs.filter((j) => {
+        if (!filters.include_dry_run && j.dry_run) return false;
+        if (status) {
+          if (status === 'RETRYING' && j.status !== STATUS.RETRY_PENDING) return false;
+          if (status !== 'RETRYING' && String(j.status || '').toUpperCase() !== status) return false;
+        }
+        if (trigger === 'DAILY' || trigger === 'WEEKLY') {
+          if (String(j.trigger_type || '').toUpperCase() !== 'SCHEDULED') return false;
+          if (String(j.schedule_type || '').toLowerCase() !== trigger.toLowerCase()) return false;
+        } else if (trigger && String(j.trigger_type || '').toUpperCase() !== trigger) return false;
+        if (format && String(j.export_format || '').toLowerCase() !== format) return false;
+        if (dest && String(j.destination_provider || '').toLowerCase() !== dest) return false;
+        const created = Date.parse(j.created_at || 0);
+        if (Number.isFinite(fromMs) && created < fromMs) return false;
+        if (Number.isFinite(toMs) && created > toMs) return false;
+        return true;
+      });
+      const total = jobs.length;
+      void createFileMetadataStore;
+      return {
+        jobs: jobs.slice(offset, offset + limit),
+        total,
+        limit,
+        offset,
+        has_more: offset + limit < total,
+      };
+    }
+  }
+
   async function findSuccessfulScheduled(key) {
     if (!key) return null;
     const { rows } = await query(
@@ -180,6 +343,28 @@ function createPostgresMetadataStore(options = {}) {
       [key]
     );
     return mapJob(rows[0]);
+  }
+
+  async function findSuccessfulOccurrence(occurrenceBase) {
+    if (!occurrenceBase) return null;
+    const { matchesOccurrenceBase } = require('./production-planning-export-schedule');
+    // Prefer prefix match for :fmt= keys; also accept exact legacy base keys.
+    const { rows } = await query(
+      `SELECT * FROM production_planning_export_jobs
+       WHERE status = 'SUCCESS' AND dry_run = FALSE AND UPPER(trigger_type) = 'SCHEDULED'
+         AND (
+           scheduled_execution_key = $1
+           OR scheduled_execution_key LIKE $2
+         )
+       ORDER BY finished_at DESC NULLS LAST
+       LIMIT 20`,
+      [occurrenceBase, `${occurrenceBase}:%`]
+    );
+    for (const row of rows) {
+      const job = mapJob(row);
+      if (matchesOccurrenceBase(job.scheduled_execution_key, occurrenceBase)) return job;
+    }
+    return null;
   }
 
   async function getLastSuccessful() {
@@ -303,7 +488,17 @@ function createPostgresMetadataStore(options = {}) {
 
   async function updateSettings(patch = {}, audit = {}) {
     const current = await getSettings();
-    const validated = validatePlanningExportSettings({ ...current, ...patch });
+    const normalizedPatch = { ...(patch || {}) };
+    if (normalizedPatch.local_time != null || normalizedPatch.localTime != null) {
+      const legacy = normalizedPatch.local_time || normalizedPatch.localTime;
+      if (normalizedPatch.daily_export_time == null && normalizedPatch.dailyExportTime == null) {
+        normalizedPatch.daily_export_time = legacy;
+      }
+      if (normalizedPatch.weekly_export_time == null && normalizedPatch.weeklyExportTime == null) {
+        normalizedPatch.weekly_export_time = legacy;
+      }
+    }
+    const validated = validatePlanningExportSettings({ ...current, ...normalizedPatch });
     const { rows } = await query(
       `INSERT INTO production_planning_export_settings (
          id, automatic_export_enabled, frequency, local_time, timezone, weekly_day,
@@ -356,7 +551,9 @@ function createPostgresMetadataStore(options = {}) {
     updateJob,
     getJob,
     listJobs,
+    queryJobs,
     findSuccessfulScheduled,
+    findSuccessfulOccurrence,
     getLastSuccessful,
     recordAttempt,
     recordSuccess,

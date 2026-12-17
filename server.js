@@ -19,6 +19,10 @@ const { createProductionPlanningExport } = require('./scripts/production-plannin
 const { createProductionPlanningPieceExport } = require('./scripts/production-planning-piece-export');
 const { createProductionPlanningPauseExport } = require('./scripts/production-planning-pause-export');
 const { createProductionPlanningReworkExport } = require('./scripts/production-planning-rework-export');
+const { createProductionPlanningCombinedExport } = require('./scripts/production-planning-combined-export');
+const {
+  registerProductionPlanningExportSettingsRoutes,
+} = require('./scripts/production-planning-export-http');
 const canonFabLabor = require('./scripts/canonical-fab-labor');
 const {
   tankReportBaseName,
@@ -5029,6 +5033,7 @@ let planningExport = null;
 let planningPieceExport = null;
 let planningPauseExport = null;
 let planningReworkExport = null;
+let planningCombinedExport = null;
 
 // Heal any tanks whose persistent rework_required was wiped to paused by End Shift.
 void dbReady
@@ -5142,6 +5147,13 @@ planningPauseExport = createProductionPlanningPauseExport(pool, {
 });
 planningReworkExport = createProductionPlanningReworkExport(pool, {
   planningExport,
+  nowIso,
+});
+planningCombinedExport = createProductionPlanningCombinedExport(pool, {
+  planningExport,
+  pieceExport: planningPieceExport,
+  pauseExport: planningPauseExport,
+  reworkExport: planningReworkExport,
   nowIso,
 });
 const { createPhase3Bulkhead } = require('./scripts/phase3-bulkhead');
@@ -12221,6 +12233,31 @@ app.get('/api/manager/production-planning-export.csv', async (req, res) => {
   }
 });
 
+app.get('/api/manager/production-planning-export/combined.csv', async (req, res) => {
+  const auth = currentManagerFromSession(req);
+  if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
+  try {
+    const start = req.query.start ? String(req.query.start) : localDateString();
+    const end = req.query.end ? String(req.query.end) : start;
+    const scope = req.query.scope ? String(req.query.scope) : 'date_range';
+    const result = await planningCombinedExport.buildReport({ startDate: start, endDate: end, scope });
+    if (!result.ok) return res.status(result.status).json(result.body);
+    const body = planningCombinedExport.buildCsv(result.body);
+    const stamp = end || start || localDateString();
+    const name = `production-planning-combined-${stamp}.csv`;
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${name}"`);
+    return res.send(body);
+  } catch (err) {
+    console.error('[production-planning-export combined csv]', err);
+    return res.status(500).json({
+      ok: false,
+      error: 'server_error',
+      message: 'Could not export Combined Production Planning CSV.',
+    });
+  }
+});
+
 app.get('/api/manager/production-planning-piece-export', async (req, res) => {
   const auth = currentManagerFromSession(req);
   if (!auth) return res.status(401).json({ ok: false, error: 'not_authenticated' });
@@ -12376,6 +12413,11 @@ app.get('/api/manager/production-planning-rework-summary.csv', async (req, res) 
       message: 'Could not export unique rework labor summary CSV.',
     });
   }
+});
+
+/** Phase 4.3 — Automatic Production Planning Export settings (non-secret; live gates remain deployment-controlled). */
+registerProductionPlanningExportSettingsRoutes(app, {
+  requireManagerOnlyJson,
 });
 
 app.get('/api/manager/production-notes', async (req, res) => {

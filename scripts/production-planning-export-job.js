@@ -7,6 +7,7 @@ const {
   buildScheduledExecutionKey,
   shouldRunScheduledNow,
   shouldRunScheduledOccurrence,
+  occurrenceBaseFromKey,
   datedFilenameForLocalDay,
   addDaysYmd,
 } = require('./production-planning-export-schedule');
@@ -14,6 +15,15 @@ const { settingsToRuntimeConfig } = require('./production-planning-export-settin
 const { createFileMetadataStore, STATUS } = require('./production-planning-export-store');
 const { createDestination } = require('./export-destinations');
 const { createPlanningExportRuntime } = require('./production-planning-export-runtime');
+const {
+  generatePlanningExportPackage,
+  historyPackageDir,
+  PACKAGE_SCHEMA_VERSION,
+} = require('./production-planning-export-package');
+const {
+  classifyExportError,
+  sanitizeExportErrorMessage,
+} = require('./production-planning-export-errors');
 
 const EXPECTED_COLUMNS = Object.freeze([
   'Tank Number',
@@ -185,7 +195,29 @@ function isRetryableError(err) {
   if (err.retryable === false) return false;
   if (err.retryable === true) return true;
   const code = String(err.code || '');
-  if (['invalid_config', 'invalid_destination', 'non_local_database', 'sharepoint_not_implemented', 'checksum_mismatch', 'column_count', 'column_order', 'duplicate_tanks', 'invalid_status', 'invalid_hours', 'automatic_export_disabled'].includes(code)) {
+  if ([
+    'invalid_config',
+    'invalid_destination',
+    'non_local_database',
+    'sharepoint_not_implemented',
+    'checksum_mismatch',
+    'column_count',
+    'column_order',
+    'duplicate_tanks',
+    'invalid_status',
+    'invalid_hours',
+    'automatic_export_disabled',
+    'package_file_count',
+    'cross_export_inconsistency',
+    'csv_validation_failed',
+    'missing_runtime',
+    'sharepoint_live_disabled',
+    'sharepoint_upload_disabled',
+    'sharepoint_validate_disabled',
+    'sharepoint_forbidden',
+    'incomplete_sharepoint_config',
+    'sharepoint_destination_mismatch',
+  ].includes(code)) {
     return false;
   }
   // Node/pg transient-ish
@@ -194,18 +226,64 @@ function isRetryableError(err) {
 }
 
 function sanitizeErrorMessage(err) {
-  const msg = String((err && err.message) || err || 'unknown_error');
-  return msg
-    .replace(/postgresql:\/\/[^@\s]+@/gi, 'postgresql://***@')
-    .replace(/Bearer\s+[A-Za-z0-9\-._~+/]+=*/g, 'Bearer ***')
-    .replace(/(password|secret|token|api[_-]?key)\s*[:=]\s*\S+/gi, '$1=***')
-    .slice(0, 500);
+  return sanitizeExportErrorMessage(err);
+}
+
+function errorFieldsFrom(err) {
+  const classified = classifyExportError(err || { code: 'unknown_failure', message: 'unknown_error' });
+  return {
+    error_message: classified.message,
+    error_code: classified.error_code,
+    error_category: classified.error_category,
+    error_disposition: classified.disposition,
+  };
+}
+
+function packageJobMeta(pkg, histDir, snapshotAt, extra = {}) {
+  const files = (pkg && pkg.files) || [];
+  const manifest = (pkg && pkg.manifest) || {};
+  return {
+    snapshot_as_of: snapshotAt || null,
+    history_dir: histDir || null,
+    eligible_tank_count: manifest.eligible_tank_count != null ? manifest.eligible_tank_count : null,
+    row_count: manifest.eligible_tank_count != null ? manifest.eligible_tank_count : null,
+    piece_count: manifest.piece_row_count != null ? manifest.piece_row_count : null,
+    pause_event_count: manifest.pause_row_count != null ? manifest.pause_row_count : null,
+    rework_event_count: manifest.rework_row_count != null ? manifest.rework_row_count : null,
+    package_file_count: files.length,
+    file_names: files.map((f) => f.filename),
+    file_sizes: files.map((f) => f.bytes),
+    file_hashes: files.map((f) => ({ filename: f.filename, sha256: f.sha256, bytes: f.bytes })),
+    file_size_bytes: files.reduce((s, f) => s + (Number(f.bytes) || 0), 0),
+    sha256: files[0] && files[0].sha256 ? files[0].sha256 : null,
+    ...extra,
+  };
 }
 
 function createProductionPlanningExportJob(deps = {}) {
   let cfg = loadPlanningExportConfig(deps.config || {});
   const store = deps.store || createFileMetadataStore({ directory: cfg.metadataDir });
-  const destination = deps.destination || createDestination(cfg.destination, { directory: cfg.localDirectory });
+  function resolveDestination(activeCfg) {
+    if (deps.destination) return deps.destination;
+    if (String(activeCfg.destination || 'local').toLowerCase() === 'sharepoint') {
+      return createDestination('sharepoint', {
+        directory: activeCfg.localDirectory,
+        config: {
+          sharepointLiveEnabled: !!activeCfg.sharepointLiveEnabled,
+          sharepointAuthLiveEnabled: !!activeCfg.sharepointAuthLiveEnabled,
+          sharepointValidateLiveEnabled: !!activeCfg.sharepointValidateLiveEnabled,
+          sharepointUploadLiveEnabled: !!activeCfg.sharepointUploadLiveEnabled,
+        },
+        // forceScheduled / manual never implies live SharePoint
+        forceMock: !activeCfg.sharepointLiveEnabled,
+        skipBackoff: !!deps.skipBackoff,
+        mockEnv: deps.mockEnv || null,
+        fetchImpl: deps.fetchImpl || null,
+      });
+    }
+    return createDestination('local', { directory: activeCfg.localDirectory });
+  }
+  let destination = resolveDestination(cfg);
 
   async function applyPersistedSettings() {
     if (!store || typeof store.getSettings !== 'function') return cfg;
@@ -230,6 +308,11 @@ function createProductionPlanningExportJob(deps = {}) {
 
   async function runOnce(options = {}) {
     await applyPersistedSettings();
+    if (!deps.destination) destination = resolveDestination(cfg);
+    // forceScheduled never enables SharePoint live gates
+    if (options.forceScheduled && cfg.destination === 'sharepoint' && !cfg.sharepointLiveEnabled) {
+      destination = resolveDestination({ ...cfg, sharepointLiveEnabled: false });
+    }
     const triggerType = String(options.triggerType || 'MANUAL').toUpperCase() === 'SCHEDULED' ? 'SCHEDULED' : 'MANUAL';
     const dryRun = !!options.dryRun;
     const now = options.now ? new Date(options.now) : new Date();
@@ -528,6 +611,434 @@ function createProductionPlanningExportJob(deps = {}) {
     }
   }
 
+  /**
+   * Phase 4.1 — five-file package run. Preserves single-file runOnce for compatibility.
+   */
+  async function runPackageOnce(options = {}) {
+    await applyPersistedSettings();
+    if (!deps.destination) destination = resolveDestination(cfg);
+    // forceScheduled / force flags must not bypass SharePoint live safety gates
+    if (
+      (options.forceScheduled || options.forceLiveSharePoint) &&
+      cfg.destination === 'sharepoint' &&
+      !cfg.sharepointLiveEnabled
+    ) {
+      destination = resolveDestination({ ...cfg, sharepointLiveEnabled: false });
+    }
+    if (options.forceLiveSharePoint && cfg.destination === 'sharepoint' && !cfg.sharepointLiveEnabled) {
+      return {
+        ok: false,
+        status: STATUS.FAILED,
+        error: 'sharepoint_live_disabled',
+        message: 'forceLiveSharePoint cannot bypass SharePoint live safety gates.',
+      };
+    }
+    const triggerType = String(options.triggerType || 'MANUAL').toUpperCase() === 'SCHEDULED' ? 'SCHEDULED' : 'MANUAL';
+    const dryRun = !!options.dryRun;
+    const now = options.now ? new Date(options.now) : new Date();
+    const snapshotAt = now.toISOString();
+
+    if (triggerType === 'SCHEDULED' && !cfg.automaticExportEnabled && !options.forceScheduled) {
+      return {
+        ok: false,
+        status: STATUS.SKIPPED,
+        error: 'automatic_export_disabled',
+        message: 'Automatic export is disabled by configuration.',
+      };
+    }
+
+    let scheduledKey = options.scheduledExecutionKey || null;
+    if (triggerType === 'SCHEDULED') {
+      const due = shouldRunScheduledOccurrence({ ...cfg, automaticExportEnabled: true }, now);
+      scheduledKey = options.scheduledExecutionKey || due.key || buildScheduledExecutionKey(cfg, now);
+      if (!options.ignoreScheduleWindow && !due.ok && !options.forceScheduled) {
+        return {
+          ok: false,
+          status: STATUS.SKIPPED,
+          scheduled_execution_key: scheduledKey,
+          error: due.reason,
+          message: `Scheduled export not due (${due.reason}).`,
+        };
+      }
+      const occurrenceBase =
+        options.occurrenceBase || occurrenceBaseFromKey(scheduledKey) || scheduledKey;
+      let prior = null;
+      if (typeof store.findSuccessfulOccurrence === 'function') {
+        prior = await store.findSuccessfulOccurrence(occurrenceBase);
+      }
+      if (!prior) prior = await store.findSuccessfulScheduled(scheduledKey);
+      if (prior && !options.allowDuplicateScheduled) {
+        return {
+          ok: true,
+          status: STATUS.SKIPPED,
+          scheduled_execution_key: scheduledKey,
+          occurrence_base: occurrenceBase,
+          skipped_duplicate_of: prior.job_id,
+          message: 'Scheduled occurrence already completed successfully.',
+        };
+      }
+    }
+
+    const window = resolveDateWindow(cfg, options);
+    const scope = String(options.scope || cfg.scope || 'hybrid_snapshot').toLowerCase();
+    const exportFormat = options.exportFormat || cfg.exportFormat || 'detailed_csv_package';
+    const lockKey = `package:${exportFormat}:${scheduledKey || `manual:${options.requestId || crypto.randomUUID()}`}`;
+    const owner = `owner_${process.pid}_${crypto.randomBytes(3).toString('hex')}`;
+    const ownershipToken = crypto.randomUUID();
+
+    const occurrenceBase =
+      options.occurrenceBase || occurrenceBaseFromKey(scheduledKey) || null;
+    const scheduleType =
+      options.scheduleType ||
+      (occurrenceBase && String(occurrenceBase).startsWith('weekly:')
+        ? 'weekly'
+        : occurrenceBase && String(occurrenceBase).startsWith('daily:')
+          ? 'daily'
+          : null);
+    const job = await store.createJob({
+      trigger_type: triggerType,
+      scheduled_execution_key: scheduledKey,
+      occurrence_base: occurrenceBase,
+      schedule_type: scheduleType,
+      scheduled_local: options.scheduledLocal || null,
+      request_id: options.requestId || crypto.randomUUID(),
+      scheduled_for: scheduledKey,
+      export_scope: scope,
+      export_format: exportFormat,
+      start_date: window.startDate,
+      end_date: window.endDate,
+      destination_provider: cfg.destination,
+      destination_identity:
+        options.destinationIdentity ||
+        (cfg.destination === 'sharepoint'
+          ? String(cfg.sharepointFolderPath || cfg.folderPath || 'Daily Production Scans')
+          : String(cfg.localDirectory || 'local')),
+      snapshot_as_of: snapshotAt,
+      max_attempts: cfg.maxAttempts,
+      initiated_by: options.initiatedBy || null,
+      dry_run: dryRun,
+      recovered_from_job_id: options.recoveredFromJobId || null,
+      missed_recovery: !!options.missedRecovery,
+    });
+
+    if (typeof store.recoverStaleJobs === 'function') {
+      await store.recoverStaleJobs(cfg.lockTtlMs).catch(() => {});
+    }
+
+    const lock = await store.acquireLock(lockKey, owner, cfg.lockTtlMs, {
+      ownershipToken,
+      jobId: job.job_id,
+    });
+    if (!lock.ok) {
+      const lockErr = Object.assign(new Error('Could not acquire execution lock (duplicate or concurrent package run).'), {
+        code: 'lock_held',
+        retryable: true,
+      });
+      await store.updateJob(job.job_id, {
+        status: STATUS.SKIPPED,
+        finished_at: new Date().toISOString(),
+        ...errorFieldsFrom(lockErr),
+      });
+      return {
+        ok: false,
+        status: STATUS.SKIPPED,
+        job_id: job.job_id,
+        scheduled_execution_key: scheduledKey,
+        error: 'lock_held',
+        message: 'Could not acquire execution lock.',
+        existing_lock: lock.existing || null,
+      };
+    }
+
+    let runtime = null;
+    let attempt = 0;
+    let lastErr = null;
+    let lastPkg = null;
+    const startedMs = Date.now();
+
+    try {
+      await store.updateJob(job.job_id, {
+        status: STATUS.RUNNING,
+        started_at: new Date().toISOString(),
+        snapshot_as_of: snapshotAt,
+        export_format: exportFormat,
+        schedule_type: scheduleType,
+        occurrence_base: occurrenceBase,
+      });
+
+      while (attempt < cfg.maxAttempts) {
+        attempt += 1;
+        if (typeof store.recordAttempt === 'function') {
+          await store.recordAttempt(job.job_id, attempt);
+        } else {
+          await store.updateJob(job.job_id, {
+            attempt_count: attempt,
+            status: attempt > 1 ? STATUS.RETRY_PENDING : STATUS.RUNNING,
+          });
+        }
+        if (typeof store.renewLock === 'function' && lock.lock) {
+          await store.renewLock(lockKey, owner, ownershipToken, cfg.lockTtlMs).catch(() => {});
+        }
+
+        try {
+          if (!runtime) {
+            runtime = deps.runtime || createPlanningExportRuntime({ requireLocal: options.requireLocal !== false });
+          }
+
+          let pkg;
+          let snapshotVerified = false;
+          let snapshotMode = 'none';
+          if (typeof runtime.withConsistentReadSnapshot === 'function' && options.skipSnapshot !== true) {
+            const snap = await runtime.withConsistentReadSnapshot(async (rt) =>
+              generatePlanningExportPackage(rt, {
+                startDate: window.startDate,
+                endDate: window.endDate,
+                scope,
+                timezone: cfg.timezone,
+                recentCompletedDays: cfg.recentCompletedDays,
+                asOf: snapshotAt,
+                jobKey: scheduledKey || job.job_id,
+                frequency: cfg.frequency,
+                snapshotMode: 'repeatable_read_read_only',
+                snapshotVerified: true,
+                exportRunId: options.exportRunId,
+                exportFormat,
+              })
+            );
+            pkg = snap.result;
+            lastPkg = pkg;
+            snapshotVerified = !!snap.snapshotVerified;
+            snapshotMode = snap.snapshotMode || 'repeatable_read_read_only';
+            if (pkg && pkg.manifest) {
+              pkg.manifest.snapshot_verified = snapshotVerified;
+              pkg.manifest.snapshot_mode = snapshotMode;
+            }
+          } else {
+            pkg = await generatePlanningExportPackage(runtime, {
+              startDate: window.startDate,
+              endDate: window.endDate,
+              scope,
+              timezone: cfg.timezone,
+              recentCompletedDays: cfg.recentCompletedDays,
+              asOf: snapshotAt,
+              jobKey: scheduledKey || job.job_id,
+              frequency: cfg.frequency,
+              snapshotMode: 'best_effort_sequential',
+              snapshotVerified: false,
+              exportRunId: options.exportRunId,
+              exportFormat,
+            });
+            lastPkg = pkg;
+          }
+
+          if (!pkg || !pkg.ok) {
+            const err = new Error('Package generation failed');
+            err.code = 'export_failed';
+            err.retryable = false;
+            throw err;
+          }
+          lastPkg = pkg;
+
+          const resolvedFormat = pkg.export_format || exportFormat;
+          let histDir = historyPackageDir(window.localYmd, cfg.frequency);
+          // Keep detailed packages on the legacy history path; isolate combined packages.
+          if (resolvedFormat === 'combined_csv') histDir = `${histDir}/combined`;
+          const writeDated = cfg.writeDated !== false && cfg.writeHistory !== false;
+          // Preserve existing protection: do not overwrite latest tank/package on empty tank population.
+          const replaceLatest = !!cfg.writeLatest && !pkg.empty_tank_population;
+
+          const meta = {
+            snapshot_at: snapshotAt,
+            snapshot_verified: snapshotVerified,
+            snapshot_mode: snapshotMode,
+            scope,
+            start_date: window.startDate,
+            end_date: window.endDate,
+            timezone: cfg.timezone,
+            package_schema_version: PACKAGE_SCHEMA_VERSION,
+            export_run_id: pkg.export_run_id,
+            eligible_tank_count: pkg.manifest.eligible_tank_count,
+            empty_tank_population: pkg.empty_tank_population,
+            history_dir: histDir,
+            files: pkg.files.map((f) => ({
+              key: f.key,
+              filename: f.filename,
+              row_count: f.row_count,
+              column_count: f.column_count,
+              bytes: f.bytes,
+              sha256: f.sha256,
+            })),
+            generation_duration_ms: pkg.generation_duration_ms,
+          };
+
+          if (dryRun) {
+            const finished = await store.updateJob(job.job_id, {
+              status: STATUS.SUCCESS,
+              delivery_status: 'DRY_RUN',
+              finished_at: new Date().toISOString(),
+              duration_ms: Date.now() - startedMs,
+              attempt_count: attempt,
+              output_filename: `${histDir}/manifest.json`,
+              publication_verified: false,
+              error_message: null,
+              error_code: null,
+              error_category: null,
+              error_disposition: null,
+              ...packageJobMeta(pkg, histDir, snapshotAt),
+            });
+            return {
+              ok: true,
+              dry_run: true,
+              status: STATUS.SUCCESS,
+              job: finished,
+              meta,
+              package: pkg,
+              destination: { provider: cfg.destination, directory: cfg.localDirectory },
+              message: 'Dry-run package succeeded; no files delivered.',
+            };
+          }
+
+          if (!destination.deliverPackage) {
+            const err = new Error('Destination does not support deliverPackage.');
+            err.code = 'invalid_destination';
+            err.retryable = false;
+            throw err;
+          }
+
+          let delivery;
+          try {
+            delivery = await destination.deliverPackage({
+              files: pkg.files.map((f) => ({
+                key: f.key,
+                filename: f.filename,
+                latestFilename:
+                  (cfg.packageLatestFilenames && cfg.packageLatestFilenames[f.key]) || f.latestFilename,
+                csvText: f.csvText,
+                sha256: f.sha256,
+                row_count: f.row_count,
+                column_count: f.column_count,
+              })),
+              manifest: pkg.manifest,
+              historyDir: histDir,
+              writeDated,
+              writeLatest: !!cfg.writeLatest,
+              replaceLatest,
+              failAfterFile: options.failAfterFile,
+              failBeforeLatest: !!options.failBeforeLatest,
+              simulateInterrupt: !!options.simulateInterrupt,
+              expectedFileCount: pkg.expected_file_count || pkg.files.length,
+              cfg: { directory: cfg.localDirectory },
+            });
+          } catch (deliverErr) {
+            if (deliverErr && (deliverErr.code === 'partial_delivery' || deliverErr.code === 'partial_package_publication')) {
+              const partial = deliverErr.delivery || {};
+              await store.updateJob(job.job_id, {
+                status: STATUS.PARTIAL,
+                delivery_status: 'PARTIAL',
+                dated_delivered: !!partial.dated_delivered,
+                latest_delivered: !!partial.latest_delivered,
+                output_filename: partial.history_dir || histDir,
+                output_path: partial.history_dir || null,
+                publication_verified: false,
+                ...packageJobMeta(pkg, partial.history_dir || histDir, snapshotAt),
+                ...errorFieldsFrom(deliverErr),
+                next_eligible_retry_at: new Date(Date.now() + 60 * 1000).toISOString(),
+              });
+            }
+            throw deliverErr;
+          }
+
+          if (!delivery || !delivery.ok) {
+            const err = new Error('Package delivery did not complete all required steps.');
+            err.code = 'partial_delivery';
+            err.retryable = true;
+            throw err;
+          }
+
+          const successPatch = {
+            status: STATUS.SUCCESS,
+            delivery_status: 'COMPLETE',
+            dated_delivered: !!delivery.dated_delivered || !writeDated,
+            latest_delivered: !!delivery.latest_delivered || !replaceLatest,
+            finished_at: new Date().toISOString(),
+            duration_ms: Date.now() - startedMs,
+            attempt_count: attempt,
+            output_filename: delivery.history_dir ? `${delivery.history_dir}/manifest.json` : histDir,
+            output_path: delivery.history_dir || null,
+            latest_filename: replaceLatest ? 'production-planning-package-latest.marker.json' : null,
+            latest_path: delivery.package_latest_marker || null,
+            publication_verified: true,
+            error_message: null,
+            error_code: null,
+            error_category: null,
+            error_disposition: null,
+            next_eligible_retry_at: null,
+            ...packageJobMeta(pkg, delivery.history_dir || histDir, snapshotAt),
+          };
+          const finished =
+            typeof store.recordSuccess === 'function'
+              ? await store.recordSuccess(job.job_id, successPatch)
+              : await store.updateJob(job.job_id, successPatch);
+
+          return {
+            ok: true,
+            status: STATUS.SUCCESS,
+            job: finished,
+            meta,
+            package: pkg,
+            delivery,
+          };
+        } catch (err) {
+          lastErr = err;
+          const retryable = isRetryableError(err);
+          if (!retryable || attempt >= cfg.maxAttempts) break;
+          const backoff = Math.min(30000, (Number(cfg.initialBackoffMs) || 1000) * 2 ** (attempt - 1));
+          await store.updateJob(job.job_id, {
+            status: STATUS.RETRY_PENDING,
+            ...errorFieldsFrom(err),
+            next_eligible_retry_at: new Date(Date.now() + backoff).toISOString(),
+          });
+          if (!options.skipBackoff) await sleep(backoff);
+        }
+      }
+
+      const failStatus = lastErr && (lastErr.code === 'partial_delivery' || lastErr.code === 'partial_package_publication')
+        ? STATUS.PARTIAL
+        : STATUS.FAILED;
+      const classified = classifyExportError(lastErr || { code: 'export_package_failed' });
+      const failPatch = {
+        status: failStatus,
+        delivery_status: failStatus === STATUS.PARTIAL ? 'PARTIAL' : 'FAILED',
+        finished_at: new Date().toISOString(),
+        duration_ms: Date.now() - startedMs,
+        attempt_count: attempt,
+        publication_verified: false,
+        ...errorFieldsFrom(lastErr),
+        next_eligible_retry_at:
+          classified.retryable ? new Date(Date.now() + 5 * 60 * 1000).toISOString() : null,
+        ...(lastPkg ? packageJobMeta(lastPkg, null, snapshotAt) : {}),
+      };
+      const failed =
+        typeof store.recordFailure === 'function'
+          ? await store.recordFailure(job.job_id, failPatch)
+          : await store.updateJob(job.job_id, failPatch);
+      return {
+        ok: false,
+        status: failStatus,
+        job: failed,
+        error: (lastErr && lastErr.code) || 'export_package_failed',
+        message: sanitizeErrorMessage(lastErr),
+        delivery: lastErr && lastErr.delivery ? lastErr.delivery : undefined,
+        package: lastPkg || undefined,
+      };
+    } finally {
+      await store.releaseLock(lockKey, owner, ownershipToken).catch(() => {});
+      if (runtime && runtime.close && !deps.runtime) {
+        await runtime.close().catch(() => {});
+      }
+    }
+  }
+
   return {
     STATUS,
     EXPECTED_COLUMNS,
@@ -542,6 +1053,7 @@ function createProductionPlanningExportJob(deps = {}) {
     buildScheduledExecutionKey: (now) => buildScheduledExecutionKey(cfg, now),
     shouldRunScheduledNow: (now) => shouldRunScheduledNow(cfg, now),
     runOnce,
+    runPackageOnce,
   };
 }
 

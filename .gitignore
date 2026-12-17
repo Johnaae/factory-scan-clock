@@ -6,8 +6,14 @@ scan.db-wal
 npm-debug.log*
 .vercel
 .env
+.env.local
+.env.production
+.env.*.local
 .env*.local
 backups/
+*.dump
+*.backup
+*.sql.gz
 installer-assets/app-staging/
 installer-assets/**/app-staging/
 installer-assets/**/*.tmp
@@ -21,9 +27,16 @@ exports/planning-jobs/
 
 scripts/test-*.js
 !scripts/test-fab-labor-accounting-regression.js
+!scripts/test-fab-qa-qc-accounting.js
 !scripts/test-production-planning-export.js
 !scripts/test-production-planning-export-job.js
 !scripts/test-production-planning-export-infra.js
+!scripts/test-production-planning-export-package.js
+!scripts/test-production-planning-sharepoint.js
+!scripts/test-production-planning-export-settings-dashboard.js
+!scripts/test-production-planning-combined-export.js
+!scripts/test-production-planning-export-scheduler.js
+!scripts/test-production-planning-export-history.js
 !scripts/test-simplified-fab-tank-complete.js
 !scripts/test-simplified-fab-piece-complete.js
 !scripts/test-production-planning-piece-export.js
@@ -32,3 +45,34 @@ scripts/test-*.js
 scripts/debug-*.js
 scripts/check-*.js
 scripts/cleanup-*.js
+scripts/tmp-*.js
+scripts/tmp-*.txt
+scripts/tmp-*.json
+scripts/tmp-*.png
+scripts/tmp-*.ps1
+scripts/tmp-*.log
+scripts/*cookie*.txt
+*cookie*.txt
+.test-cookies.txt
+cookies.txt
+session-cookies.txt
+tmp-dept/
+tmp-dome-decouple/
+tmp-dome-status/
+tmp-ps/
+*.pem
+*.pfx
+*.p12
+*.key
+!scripts/**/*.md
+certs/
+secrets/
+# Public certificate fixtures may be added under docs/ or test fixtures intentionally;
+# private key material must never be committed.
+*.sql.bak
+backup.sql
+**/backups/**
+exports/**/*.csv
+!docs/**/*.csv
+local-exports/
+tmp-exports/**

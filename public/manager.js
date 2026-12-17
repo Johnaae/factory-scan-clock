@@ -3518,6 +3518,9 @@ async function refreshAll() {
     await loadTankLaborReport();
   }
   await loadProductionNotes();
+  if (typeof loadAutoExportSettings === 'function' && document.getElementById('planningAutoExportSection')) {
+    await loadAutoExportSettings();
+  }
 }
 
 function todayLocalDateInput(d = new Date()) {
@@ -3622,6 +3625,7 @@ const btnTankLaborLastMonth = document.getElementById('btnTankLaborLastMonth');
 const planningExportStart = document.getElementById('planningExportStart');
 const planningExportEnd = document.getElementById('planningExportEnd');
 const planningExportHint = document.getElementById('planningExportHint');
+const btnPlanningCombinedExportCsv = document.getElementById('btnPlanningCombinedExportCsv');
 const btnPlanningExportCsv = document.getElementById('btnPlanningExportCsv');
 const btnPlanningPieceExportCsv = document.getElementById('btnPlanningPieceExportCsv');
 const planningPieceExportHint = document.getElementById('planningPieceExportHint');
@@ -3880,25 +3884,25 @@ function setPlanningExportHint(message, isError) {
   if (isError) planningExportHint.classList.add('is-error');
 }
 
-async function exportProductionPlanningCsv() {
+async function downloadPlanningCsv(url, filename, busyButton, idleLabel) {
   const start = planningExportStart && planningExportStart.value ? planningExportStart.value : todayLocalDateInput();
   const end = planningExportEnd && planningExportEnd.value ? planningExportEnd.value : start;
   if (planningExportStart && !planningExportStart.value) planningExportStart.value = start;
   if (planningExportEnd && !planningExportEnd.value) planningExportEnd.value = end;
   if (end < start) {
     setPlanningExportHint('End date must be greater than or equal to start date.', true);
-    return;
+    return false;
   }
-  if (btnPlanningExportCsv) {
-    btnPlanningExportCsv.disabled = true;
-    btnPlanningExportCsv.textContent = 'Exporting…';
+  if (busyButton) {
+    busyButton.disabled = true;
+    busyButton.textContent = 'Exporting…';
   }
   setPlanningExportHint('Preparing CSV export…');
   try {
-    const url = `/api/manager/production-planning-export.csv?start=${encodeURIComponent(
-      start
-    )}&end=${encodeURIComponent(end)}&scope=date_range`;
-    const res = await fetch(url, { credentials: 'same-origin' });
+    const resolvedUrl = url
+      .replace('__START__', encodeURIComponent(start))
+      .replace('__END__', encodeURIComponent(end));
+    const res = await fetch(resolvedUrl, { credentials: 'same-origin' });
     if (!res.ok) {
       let message = 'Could not export Production Planning CSV.';
       try {
@@ -3910,24 +3914,44 @@ async function exportProductionPlanningCsv() {
       throw new Error(message);
     }
     const blob = await res.blob();
-    const filename = `production-planning-${end || start}.csv`;
+    const resolvedName = filename.replace('__STAMP__', end || start);
     const href = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = href;
-    a.download = filename;
+    a.download = resolvedName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(href);
-    setPlanningExportHint(`Exported ${filename}`);
+    setPlanningExportHint(`Exported ${resolvedName}`);
+    return true;
   } catch (err) {
     setPlanningExportHint((err && err.message) || 'Could not export Production Planning CSV.', true);
+    return false;
   } finally {
-    if (btnPlanningExportCsv) {
-      btnPlanningExportCsv.disabled = false;
-      btnPlanningExportCsv.textContent = 'Export CSV';
+    if (busyButton) {
+      busyButton.disabled = false;
+      busyButton.textContent = idleLabel;
     }
   }
+}
+
+async function exportProductionPlanningCombinedCsv() {
+  await downloadPlanningCsv(
+    '/api/manager/production-planning-export/combined.csv?start=__START__&end=__END__&scope=date_range',
+    'production-planning-combined-__STAMP__.csv',
+    btnPlanningCombinedExportCsv,
+    'Export Combined CSV'
+  );
+}
+
+async function exportProductionPlanningCsv() {
+  await downloadPlanningCsv(
+    '/api/manager/production-planning-export.csv?start=__START__&end=__END__&scope=date_range',
+    'production-planning-__STAMP__.csv',
+    btnPlanningExportCsv,
+    'Tank Production Planning CSV'
+  );
 }
 
 async function loadProductionNotes() {
@@ -4265,6 +4289,9 @@ async function exportProductionPlanningReworkCsv(kind) {
   }
 }
 
+if (btnPlanningCombinedExportCsv) {
+  btnPlanningCombinedExportCsv.addEventListener('click', () => void exportProductionPlanningCombinedCsv());
+}
 if (btnPlanningExportCsv) btnPlanningExportCsv.addEventListener('click', () => void exportProductionPlanningCsv());
 if (btnPlanningPauseExportCsv) btnPlanningPauseExportCsv.addEventListener('click', () => void exportProductionPlanningPauseCsv());
 if (btnPlanningPieceExportCsv) btnPlanningPieceExportCsv.addEventListener('click', () => void exportProductionPlanningPieceCsv());
@@ -4294,6 +4321,570 @@ if (btnPlanningExportLastMonth) {
 }
 if (planningExportStart) planningExportStart.addEventListener('change', () => setPlanningExportHint(''));
 if (planningExportEnd) planningExportEnd.addEventListener('change', () => setPlanningExportHint(''));
+
+/* ---- Automatic Production Planning Export settings (Phase 4.3) ---- */
+const autoExportSection = document.getElementById('planningAutoExportSection');
+const autoExportHint = document.getElementById('autoExportHint');
+const autoExportPreviewOut = document.getElementById('autoExportPreviewOut');
+const autoExportDirty = { value: false };
+let autoExportSnapshot = null;
+
+function setAutoExportHint(msg, kind) {
+  if (!autoExportHint) return;
+  autoExportHint.textContent = msg || '';
+  autoExportHint.style.color = kind === 'error' ? '#b91c1c' : kind === 'ok' ? '#166534' : '';
+}
+
+function hhmmFromInput(v) {
+  const s = String(v || '').trim();
+  if (/^\d{2}:\d{2}$/.test(s)) return s;
+  if (/^\d{2}:\d{2}:\d{2}$/.test(s)) return s.slice(0, 5);
+  return s;
+}
+
+function formatJobSpan(job) {
+  if (!job || job === 'unavailable') return 'unavailable';
+  if (typeof job === 'string') return job;
+  const when = job.finished_at || job.started_at || '—';
+  return `${job.status || '—'} @ ${when}${job.job_id ? ` (${job.job_id})` : ''}`;
+}
+
+function markAutoExportDirty() {
+  autoExportDirty.value = true;
+}
+
+function renderAutoExportPackageContents(format) {
+  const el = (id) => document.getElementById(id);
+  const fmt = format === 'detailed_csv_package' ? 'detailed_csv_package' : 'combined_csv';
+  if (el('autoExportPackageDescription')) {
+    el('autoExportPackageDescription').textContent =
+      fmt === 'detailed_csv_package'
+        ? 'Five detailed CSV files for event-level analysis. Same eligible tank population.'
+        : 'Combined CSV includes all five report areas in one file (one row per tank).';
+  }
+  const list = el('autoExportPackageList');
+  if (!list) return;
+  if (fmt === 'detailed_csv_package') {
+    list.innerHTML = [
+      'Tank Production Planning (40 cols)',
+      'FAB Piece Details (19 cols)',
+      'Production Pause Details (21 cols)',
+      'Worker Rework Details (23 cols)',
+      'Unique Rework Labor (7 cols)',
+    ]
+      .map((t) => `<li>${t}</li>`)
+      .join('');
+  } else {
+    list.innerHTML = '<li>Combined Production Planning (115 cols)</li>';
+  }
+}
+
+function bindAutoExportDirtyWatchers() {
+  [
+    'autoExportRequestedEnabled',
+    'autoExportDailyEnabled',
+    'autoExportWeeklyEnabled',
+    'autoExportDailyTime',
+    'autoExportWeeklyTime',
+    'autoExportWeeklyDay',
+    'autoExportTimezone',
+    'autoExportScope',
+    'autoExportRecentDays',
+    'autoExportWriteHistory',
+    'autoExportWriteLatest',
+    'autoExportFormat',
+  ].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('change', markAutoExportDirty);
+    el.addEventListener('input', markAutoExportDirty);
+  });
+  const formatEl = document.getElementById('autoExportFormat');
+  if (formatEl) {
+    formatEl.addEventListener('change', () => {
+      renderAutoExportPackageContents(formatEl.value);
+    });
+  }
+}
+
+function applyAutoExportSettingsToForm(data) {
+  const req = (data && data.requested) || {};
+  const el = (id) => document.getElementById(id);
+  if (el('autoExportRequestedEnabled')) el('autoExportRequestedEnabled').checked = !!req.automatic_export_enabled;
+  if (el('autoExportDailyEnabled')) el('autoExportDailyEnabled').checked = !!req.daily_export_enabled;
+  if (el('autoExportWeeklyEnabled')) el('autoExportWeeklyEnabled').checked = !!req.weekly_export_enabled;
+  if (el('autoExportDailyTime')) el('autoExportDailyTime').value = hhmmFromInput(req.daily_export_time || '23:00');
+  if (el('autoExportWeeklyTime')) el('autoExportWeeklyTime').value = hhmmFromInput(req.weekly_export_time || '23:00');
+  if (el('autoExportWeeklyDay')) el('autoExportWeeklyDay').value = req.weekly_day || 'Sunday';
+  if (el('autoExportTimezone')) el('autoExportTimezone').value = req.timezone || 'America/Chicago';
+  if (el('autoExportScope')) {
+    const scope = req.export_scope || 'hybrid_snapshot';
+    el('autoExportScope').value = ['active_snapshot', 'recently_completed', 'hybrid_snapshot'].includes(scope)
+      ? scope
+      : 'hybrid_snapshot';
+  }
+  if (el('autoExportRecentDays')) el('autoExportRecentDays').value = String(req.recent_completed_days != null ? req.recent_completed_days : 30);
+  if (el('autoExportWriteHistory')) el('autoExportWriteHistory').checked = req.dated_file_enabled !== false;
+  if (el('autoExportWriteLatest')) el('autoExportWriteLatest').checked = req.latest_file_enabled !== false;
+  if (el('autoExportFormat')) {
+    const fmt = req.export_format === 'detailed_csv_package' ? 'detailed_csv_package' : 'combined_csv';
+    el('autoExportFormat').value = fmt;
+  }
+
+  const status = data.automation_status || {};
+  if (el('autoExportStatusLabel')) {
+    el('autoExportStatusLabel').textContent = status.label || status.code || 'Unknown';
+  }
+  if (el('autoExportStatusDetail')) {
+    const eff = data.effective && data.effective.automatic_export_enabled ? 'effective: enabled' : 'effective: disabled';
+    const reasons = status.reasons && status.reasons.length ? ` (${status.reasons.join(', ')})` : '';
+    el('autoExportStatusDetail').textContent = `Requested: ${req.automatic_export_enabled ? 'on' : 'off'} · ${eff}${reasons}`;
+  }
+  const sp = data.sharepoint_connection || {};
+  if (el('autoExportSharePointStatus')) {
+    el('autoExportSharePointStatus').textContent = `${sp.label || sp.code || 'Unknown'}${sp.mode === 'mock' ? ' (mock — not live)' : ''}`;
+  }
+  const dest = data.destination_display || {};
+  if (el('autoExportDestinationDisplay')) {
+    el('autoExportDestinationDisplay').textContent = `${dest.provider || 'local'}${dest.folder_path ? ` · ${dest.folder_path}` : ''}`;
+  }
+  if (Array.isArray(data.package_contents) && data.package_contents.length) {
+    if (el('autoExportPackageDescription')) {
+      el('autoExportPackageDescription').textContent =
+        data.package_description ||
+        (req.export_format === 'detailed_csv_package'
+          ? 'Five detailed CSV files for event-level analysis.'
+          : 'Combined CSV includes all five report areas in one file (one row per tank).');
+    }
+    const list = el('autoExportPackageList');
+    if (list) {
+      list.innerHTML = data.package_contents
+        .map((f) => `<li>${escapeHtml(f.label || f.filename)} (${Number(f.columns) || '?'} cols)</li>`)
+        .join('');
+    }
+  } else {
+    renderAutoExportPackageContents(req.export_format);
+  }
+  autoExportDirty.value = false;
+  autoExportSnapshot = data;
+}
+
+async function loadAutoExportStatus() {
+  if (!autoExportSection) return;
+  const { res, data } = await apiJson('/api/manager/production-planning-export/status');
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Could not load export status.', 'error');
+    return;
+  }
+  const el = (id) => document.getElementById(id);
+  if (el('autoExportActivationMode')) {
+    const mode = data.activation_mode || (data.automation_status && data.automation_status.code) || 'unavailable';
+    el('autoExportActivationMode').textContent = String(mode);
+  }
+  if (el('autoExportRequestedStatus') && data.automation_status) {
+    el('autoExportRequestedStatus').textContent = data.requested && data.requested.automatic_export_enabled ? 'on' : 'off';
+  }
+  if (el('autoExportEffectiveStatus') && data.automation_status) {
+    el('autoExportEffectiveStatus').textContent = data.automation_status.label || data.automation_status.code;
+  }
+  if (el('autoExportMonDestination') && data.destination_display) {
+    el('autoExportMonDestination').textContent = `${data.destination_display.provider || 'local'}${
+      data.destination_display.folder_path ? ` · ${data.destination_display.folder_path}` : ''
+    }`;
+  }
+  if (el('autoExportMonFormat')) {
+    el('autoExportMonFormat').textContent = String(
+      data.export_format || (data.requested && data.requested.export_format) || 'unavailable'
+    );
+  }
+  if (el('autoExportNextDaily')) el('autoExportNextDaily').textContent = String(data.next_daily || (data.schedule && data.schedule.next_daily) || 'Not scheduled');
+  if (el('autoExportNextWeekly')) el('autoExportNextWeekly').textContent = String(data.next_weekly || (data.schedule && data.schedule.next_weekly) || 'Not scheduled');
+  if (el('autoExportNextScheduled')) el('autoExportNextScheduled').textContent = String(data.next_scheduled || 'Not scheduled');
+  if (el('autoExportLastAttempted')) el('autoExportLastAttempted').textContent = formatJobSpan(data.last_attempted_export);
+  if (el('autoExportLastSuccess')) el('autoExportLastSuccess').textContent = formatJobSpan(data.last_successful_export);
+  if (el('autoExportLastFailed')) el('autoExportLastFailed').textContent = formatJobSpan(data.last_failed_export);
+  if (el('autoExportLastScheduledSuccess')) {
+    el('autoExportLastScheduledSuccess').textContent = formatJobSpan(data.last_successful_scheduled_export);
+  }
+  if (el('autoExportLastScheduledFailed')) {
+    el('autoExportLastScheduledFailed').textContent = formatJobSpan(data.last_failed_scheduled_export);
+  }
+  if (el('autoExportNextRetry')) {
+    el('autoExportNextRetry').textContent = data.next_eligible_retry
+      ? String(data.next_eligible_retry)
+      : 'None';
+  }
+  if (el('autoExportConsecutiveFailures')) {
+    el('autoExportConsecutiveFailures').textContent = String(
+      data.consecutive_failure_count != null ? data.consecutive_failure_count : 0
+    );
+  }
+  if (el('autoExportLatestPackage')) el('autoExportLatestPackage').textContent = String(data.latest_package_status || 'unavailable');
+  if (el('autoExportCounts')) {
+    const fmt = data.export_format || (data.requested && data.requested.export_format) || '';
+    el('autoExportCounts').textContent = `format ${fmt || '—'} · files ${data.exported_file_count} · tanks ${data.eligible_tank_count}`;
+  }
+  if (el('autoExportLastError')) el('autoExportLastError').textContent = String(data.last_sanitized_error || 'unavailable');
+  if (el('autoExportScheduleNote') && data.schedule) {
+    const d = data.schedule.daily || {};
+    const w = data.schedule.weekly || {};
+    el('autoExportScheduleNote').textContent = [
+      data.schedule.note || '',
+      d.hypothetical_next ? `Daily would run: ${d.hypothetical_next}` : '',
+      w.hypothetical_next ? `Weekly would run: ${w.hypothetical_next}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+  }
+  if (el('autoExportStatusLabel') && data.automation_status) {
+    el('autoExportStatusLabel').textContent = data.automation_status.label || data.automation_status.code;
+  }
+  if (el('autoExportSharePointStatus') && data.sharepoint_connection) {
+    const sp = data.sharepoint_connection;
+    el('autoExportSharePointStatus').textContent = `${sp.label || sp.code}${sp.mode === 'mock' ? ' (mock — not live)' : ''}`;
+  }
+
+  // Health endpoint (Phase 4.5)
+  try {
+    const healthRes = await apiJson('/api/manager/production-planning-export/health');
+    if (healthRes.res.ok && healthRes.data && healthRes.data.ok && healthRes.data.health) {
+      const h = healthRes.data.health;
+      if (el('autoExportHealthBadge')) {
+        el('autoExportHealthBadge').textContent = `${h.code}${h.reason ? ` — ${h.reason}` : ''}`;
+      }
+      if (el('autoExportHealthNote')) {
+        el('autoExportHealthNote').textContent = healthRes.data.note || '';
+      }
+      if (el('autoExportNextRetry') && healthRes.data.next_eligible_retry) {
+        el('autoExportNextRetry').textContent = String(healthRes.data.next_eligible_retry);
+      }
+      if (el('autoExportConsecutiveFailures') && healthRes.data.consecutive_failures != null) {
+        el('autoExportConsecutiveFailures').textContent = String(healthRes.data.consecutive_failures);
+      }
+    }
+  } catch (_e) {
+    /* health is optional enrichment */
+  }
+}
+
+const autoExportHistoryState = { offset: 0, limit: 15, total: 0 };
+
+function statusBadgeHtml(statusDisplay) {
+  const s = String(statusDisplay || '').toUpperCase();
+  let color = '#64748b';
+  if (s === 'SUCCESS') color = '#166534';
+  else if (s === 'FAILED' || s === 'ERROR') color = '#b91c1c';
+  else if (s === 'PARTIAL' || s === 'WARNING' || s === 'RETRYING') color = '#b45309';
+  else if (s === 'SKIPPED') color = '#475569';
+  return `<span style="color:${color};font-weight:600">${escapeHtml(s || '—')}</span>`;
+}
+
+async function loadAutoExportHistory() {
+  if (!autoExportSection || !document.getElementById('autoExportHistoryBody')) return;
+  const status = (document.getElementById('autoExportHistStatus') || {}).value || '';
+  const trigger = (document.getElementById('autoExportHistTrigger') || {}).value || '';
+  const format = (document.getElementById('autoExportHistFormat') || {}).value || '';
+  const dest = (document.getElementById('autoExportHistDest') || {}).value || '';
+  const qs = new URLSearchParams({
+    limit: String(autoExportHistoryState.limit),
+    offset: String(autoExportHistoryState.offset),
+  });
+  if (status) qs.set('status', status);
+  if (trigger) qs.set('trigger', trigger);
+  if (format) qs.set('format', format);
+  if (dest) qs.set('destination', dest);
+  const { res, data } = await apiJson(`/api/manager/production-planning-export/jobs?${qs.toString()}`);
+  const body = document.getElementById('autoExportHistoryBody');
+  if (!res.ok || !data.ok) {
+    if (body) body.innerHTML = `<tr><td colspan="10" class="muted">${escapeHtml((data && data.message) || 'Could not load history.')}</td></tr>`;
+    return;
+  }
+  autoExportHistoryState.total = data.total || 0;
+  const page = Math.floor(autoExportHistoryState.offset / autoExportHistoryState.limit) + 1;
+  const pageEl = document.getElementById('autoExportHistPage');
+  if (pageEl) {
+    pageEl.textContent = `Page ${page} · ${data.total || 0} total`;
+  }
+  if (!data.jobs || !data.jobs.length) {
+    body.innerHTML = '<tr><td colspan="10" class="muted">No export executions yet.</td></tr>';
+    return;
+  }
+  body.innerHTML = data.jobs
+    .map((j) => {
+      const when = j.finished_at || j.started_at || j.created_at || '—';
+      const dur = j.duration_ms != null ? `${Math.round(j.duration_ms / 1000)}s` : '—';
+      const actions = [
+        `<button type="button" class="btn btn-sm" data-ppe-detail="${escapeHtml(j.job_id)}">Details</button>`,
+      ];
+      if (j.can_retry) {
+        actions.push(
+          `<button type="button" class="btn btn-sm" data-ppe-retry="${escapeHtml(j.job_id)}">${
+            j.can_recover_partial ? 'Recover' : 'Retry'
+          }</button>`
+        );
+      }
+      if (j.download_available) {
+        actions.push(
+          `<a class="btn btn-sm" href="/api/manager/production-planning-export/jobs/${encodeURIComponent(
+            j.job_id
+          )}/download">Download</a>`
+        );
+      }
+      return `<tr>
+        <td>${escapeHtml(String(when).replace('T', ' ').slice(0, 19))}</td>
+        <td>${escapeHtml(j.trigger || '—')}</td>
+        <td>${escapeHtml(j.export_format || '—')}</td>
+        <td>${escapeHtml(j.destination_provider || '—')}</td>
+        <td>${statusBadgeHtml(j.status_display || j.status)}</td>
+        <td>${j.tank_count != null ? j.tank_count : '—'}</td>
+        <td>${j.file_count != null ? j.file_count : '—'}</td>
+        <td>${dur}</td>
+        <td>${j.attempt_count != null ? j.attempt_count : '—'}</td>
+        <td style="white-space:nowrap">${actions.join(' ')}</td>
+      </tr>`;
+    })
+    .join('');
+}
+
+async function showAutoExportExecutionDetail(jobId) {
+  const panel = document.getElementById('autoExportHistoryDetail');
+  if (!panel) return;
+  panel.style.display = 'block';
+  panel.textContent = 'Loading details…';
+  const { res, data } = await apiJson(
+    `/api/manager/production-planning-export/jobs/${encodeURIComponent(jobId)}`
+  );
+  if (!res.ok || !data.ok) {
+    panel.textContent = (data && data.message) || 'Could not load execution details.';
+    return;
+  }
+  const ex = data.execution || {};
+  const lines = [
+    `Execution: ${ex.job_id}`,
+    `Trigger: ${ex.trigger} · Format: ${ex.export_format} · Dest: ${ex.destination_provider}`,
+    `Status: ${ex.status_display || ex.status} · Delivery: ${ex.delivery_status} · Verified: ${ex.publication_verified}`,
+    `Scheduled local: ${ex.scheduled_local || '—'}`,
+    `Started: ${ex.started_at || '—'} · Finished: ${ex.finished_at || '—'}`,
+    `Snapshot as_of: ${ex.snapshot_as_of || '—'}`,
+    `Tanks: ${ex.tank_count != null ? ex.tank_count : '—'} · Files: ${ex.file_count != null ? ex.file_count : '—'} · Attempts: ${ex.attempt_count}`,
+    `Occurrence: ${ex.scheduled_occurrence_id || '—'}`,
+    `Recovered from: ${ex.recovered_from_job_id || '—'}`,
+    ex.error_code ? `Error: [${ex.error_code} / ${ex.error_category}] ${ex.error_message || ''}` : 'Error: none',
+    ex.recommended_next_action ? `Next action: ${ex.recommended_next_action}` : '',
+    Array.isArray(ex.file_hashes) && ex.file_hashes.length
+      ? `Files:\n${ex.file_hashes.map((f) => `  - ${f.filename} sha256=${(f.sha256 || '').slice(0, 16)}…`).join('\n')}`
+      : '',
+  ].filter(Boolean);
+  panel.textContent = lines.join('\n');
+}
+
+async function retryAutoExportExecution(jobId, recoverPartial) {
+  const label = recoverPartial ? 'Recover partial export' : 'Retry failed export';
+  if (!window.confirm(`${label} for ${jobId}?\n\nCreates a new linked execution. Snapshot time will be the recovery run time.`)) {
+    return;
+  }
+  setAutoExportHint(`${label}…`);
+  const { res, data } = await apiJson(
+    `/api/manager/production-planning-export/jobs/${encodeURIComponent(jobId)}/retry`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recoverPartial: !!recoverPartial }),
+    }
+  );
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Retry failed.', 'error');
+    return;
+  }
+  setAutoExportHint(data.message || 'Recovery completed.', 'ok');
+  await loadAutoExportStatus();
+  await loadAutoExportHistory();
+}
+
+async function loadAutoExportSettings() {
+  if (!autoExportSection) return;
+  setAutoExportHint('Loading settings…');
+  const { res, data } = await apiJson('/api/manager/production-planning-export/settings');
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Could not load automatic export settings.', 'error');
+    return;
+  }
+  applyAutoExportSettingsToForm(data);
+  await loadAutoExportStatus();
+  await loadAutoExportHistory();
+  setAutoExportHint(
+    data.persistence && data.persistence.note
+      ? `Loaded. ${data.persistence.note}`
+      : 'Settings loaded. Effective automation remains disabled until deployment gates are enabled.',
+    'ok'
+  );
+}
+
+function collectAutoExportSettingsPayload() {
+  const el = (id) => document.getElementById(id);
+  return {
+    automatic_export_enabled: !!(el('autoExportRequestedEnabled') && el('autoExportRequestedEnabled').checked),
+    daily_export_enabled: !!(el('autoExportDailyEnabled') && el('autoExportDailyEnabled').checked),
+    weekly_export_enabled: !!(el('autoExportWeeklyEnabled') && el('autoExportWeeklyEnabled').checked),
+    daily_export_time: hhmmFromInput(el('autoExportDailyTime') && el('autoExportDailyTime').value),
+    weekly_export_time: hhmmFromInput(el('autoExportWeeklyTime') && el('autoExportWeeklyTime').value),
+    weekly_day: (el('autoExportWeeklyDay') && el('autoExportWeeklyDay').value) || 'Sunday',
+    timezone: (el('autoExportTimezone') && el('autoExportTimezone').value) || 'America/Chicago',
+    export_scope: (el('autoExportScope') && el('autoExportScope').value) || 'hybrid_snapshot',
+    recent_completed_days: Number(el('autoExportRecentDays') && el('autoExportRecentDays').value),
+    dated_file_enabled: !!(el('autoExportWriteHistory') && el('autoExportWriteHistory').checked),
+    latest_file_enabled: !!(el('autoExportWriteLatest') && el('autoExportWriteLatest').checked),
+    export_format: (el('autoExportFormat') && el('autoExportFormat').value) || 'combined_csv',
+  };
+}
+
+async function saveAutoExportSettings() {
+  const payload = collectAutoExportSettingsPayload();
+  setAutoExportHint('Saving…');
+  const { res, data } = await apiJson('/api/manager/production-planning-export/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Save failed.', 'error');
+    return;
+  }
+  applyAutoExportSettingsToForm(data);
+  await loadAutoExportStatus();
+  setAutoExportHint('Settings saved. Requested automation does not enable the scheduler.', 'ok');
+}
+
+async function previewAutoExport() {
+  setAutoExportHint('Generating read-only preview…');
+  if (autoExportPreviewOut) autoExportPreviewOut.textContent = '';
+  const { res, data } = await apiJson('/api/manager/production-planning-export/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      scope: (document.getElementById('autoExportScope') && document.getElementById('autoExportScope').value) || 'hybrid_snapshot',
+      export_format:
+        (document.getElementById('autoExportFormat') && document.getElementById('autoExportFormat').value) ||
+        'combined_csv',
+    }),
+  });
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Preview failed.', 'error');
+    return;
+  }
+  const lines = [
+    `Export format: ${data.export_format || '—'}`,
+    `Customer-facing files: ${data.customer_facing_file_count != null ? data.customer_facing_file_count : (data.files || []).length}`,
+    `Eligible tanks: ${data.eligible_tank_count}`,
+    `Snapshot verified: ${data.snapshot_verified}`,
+    `Uploaded: ${data.uploaded} · History published: ${data.history_published} · Latest replaced: ${data.latest_replaced}`,
+    ...(data.files || []).map((f) => `${f.filename}: ${f.row_count} rows / ${f.column_count} cols / ${f.bytes} bytes`),
+  ];
+  if (autoExportPreviewOut) autoExportPreviewOut.textContent = lines.join('\n');
+  setAutoExportHint('Preview complete (read-only; nothing uploaded).', 'ok');
+}
+
+async function validateAutoExportConnection() {
+  setAutoExportHint('Validating connection (read-only)…');
+  const { res, data } = await apiJson('/api/manager/production-planning-export/validate-connection', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ forceMock: true, asSharePoint: true }),
+  });
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Connection validation failed.', 'error');
+    return;
+  }
+  setAutoExportHint(data.message || 'Connection validated.', 'ok');
+  await loadAutoExportSettings();
+}
+
+async function runAutoExportNow() {
+  if (autoExportDirty.value) {
+    const proceed = window.confirm('You have unsaved settings changes. Run with the last saved settings?');
+    if (!proceed) return;
+  }
+  const fmt =
+    (document.getElementById('autoExportFormat') && document.getElementById('autoExportFormat').value) ||
+    'combined_csv';
+  const confirmed = window.confirm(
+    `Run the Production Planning export now (${fmt === 'detailed_csv_package' ? '5-file package' : 'combined CSV'})?\n\nThis uses the local/mock destination only in this phase and will not bypass live SharePoint gates.`
+  );
+  if (!confirmed) return;
+  setAutoExportHint('Running export…');
+  const { res, data } = await apiJson('/api/manager/production-planning-export/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ confirmed: true }),
+  });
+  if (!res.ok || !data.ok) {
+    setAutoExportHint((data && data.message) || 'Run Export Now failed.', 'error');
+    return;
+  }
+  setAutoExportHint(`Export finished: ${(data.result && data.result.status) || 'ok'}`, 'ok');
+  await loadAutoExportStatus();
+  await loadAutoExportHistory();
+}
+
+const btnAutoExportRefresh = document.getElementById('btnAutoExportRefresh');
+const btnAutoExportSave = document.getElementById('btnAutoExportSave');
+const btnAutoExportPreview = document.getElementById('btnAutoExportPreview');
+const btnAutoExportValidateConnection = document.getElementById('btnAutoExportValidateConnection');
+const btnAutoExportRun = document.getElementById('btnAutoExportRun');
+if (btnAutoExportRefresh) btnAutoExportRefresh.addEventListener('click', () => void loadAutoExportSettings());
+if (btnAutoExportSave) btnAutoExportSave.addEventListener('click', () => void saveAutoExportSettings());
+if (btnAutoExportPreview) btnAutoExportPreview.addEventListener('click', () => void previewAutoExport());
+if (btnAutoExportValidateConnection) {
+  btnAutoExportValidateConnection.addEventListener('click', () => void validateAutoExportConnection());
+}
+if (btnAutoExportRun) btnAutoExportRun.addEventListener('click', () => void runAutoExportNow());
+const btnAutoExportHistoryRefresh = document.getElementById('btnAutoExportHistoryRefresh');
+if (btnAutoExportHistoryRefresh) {
+  btnAutoExportHistoryRefresh.addEventListener('click', () => void loadAutoExportHistory());
+}
+['autoExportHistStatus', 'autoExportHistTrigger', 'autoExportHistFormat', 'autoExportHistDest'].forEach((id) => {
+  const node = document.getElementById(id);
+  if (node) {
+    node.addEventListener('change', () => {
+      autoExportHistoryState.offset = 0;
+      void loadAutoExportHistory();
+    });
+  }
+});
+const btnAutoExportHistPrev = document.getElementById('btnAutoExportHistPrev');
+const btnAutoExportHistNext = document.getElementById('btnAutoExportHistNext');
+if (btnAutoExportHistPrev) {
+  btnAutoExportHistPrev.addEventListener('click', () => {
+    autoExportHistoryState.offset = Math.max(0, autoExportHistoryState.offset - autoExportHistoryState.limit);
+    void loadAutoExportHistory();
+  });
+}
+if (btnAutoExportHistNext) {
+  btnAutoExportHistNext.addEventListener('click', () => {
+    if (autoExportHistoryState.offset + autoExportHistoryState.limit < autoExportHistoryState.total) {
+      autoExportHistoryState.offset += autoExportHistoryState.limit;
+      void loadAutoExportHistory();
+    }
+  });
+}
+const autoExportHistoryBody = document.getElementById('autoExportHistoryBody');
+if (autoExportHistoryBody) {
+  autoExportHistoryBody.addEventListener('click', (event) => {
+    const detail = event.target.closest('[data-ppe-detail]');
+    if (detail) {
+      void showAutoExportExecutionDetail(detail.getAttribute('data-ppe-detail'));
+      return;
+    }
+    const retry = event.target.closest('[data-ppe-retry]');
+    if (retry) {
+      const id = retry.getAttribute('data-ppe-retry');
+      const recover = /recover/i.test(retry.textContent || '');
+      void retryAutoExportExecution(id, recover);
+    }
+  });
+}
+bindAutoExportDirtyWatchers();
+
 if (tankLaborBody) {
   tankLaborBody.addEventListener('click', (event) => {
     const toggle = event.target.closest('[data-labor-toggle]');

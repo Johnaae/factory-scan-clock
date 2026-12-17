@@ -794,7 +794,12 @@ class Client {
 
     const html = fs.readFileSync(path.join(process.cwd(), 'public/manager.html'), 'utf8');
     const js = fs.readFileSync(path.join(process.cwd(), 'public/manager.js'), 'utf8');
-    ok(html.includes('Export Worker Rework Labor CSV') && html.includes('Do not add it to Total Labor Hours again.') && html.includes('manager.js?v=47'), 'Manager Dashboard rework controls');
+    ok(
+      (html.includes('Worker Rework Labor CSV') || html.includes('Export Worker Rework Labor CSV')) &&
+        html.includes('Do not add it to Total Labor Hours again.') &&
+        html.includes('manager.js?v=50'),
+      'Manager Dashboard rework controls'
+    );
     ok(js.includes('exportProductionPlanningReworkCsv') && js.includes('/api/manager/production-planning-rework-export.csv'), 'Manager JS wiring for rework export');
 
     const M = new Client();

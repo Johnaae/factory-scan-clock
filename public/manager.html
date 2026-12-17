@@ -276,18 +276,14 @@
           <div class="card-header-main">
             <h2 class="card-title">Production Planning Export</h2>
             <p class="card-kicker">
-              Dedicated CSV for external production planning. Includes production status, completion dates, labor hours, and associated QA/QC notes.
+              Export one CSV containing tank production status, individual FAB pieces, production pauses, QA/QC information, and worker rework labor.
             </p>
           </div>
           <div class="toolbar">
             <button id="btnPlanningExportThisWeek" class="btn btn-sm" type="button">This Week</button>
             <button id="btnPlanningExportThisMonth" class="btn btn-sm" type="button">This Month</button>
             <button id="btnPlanningExportLastMonth" class="btn btn-sm" type="button">Last Month</button>
-            <button id="btnPlanningExportCsv" class="btn btn-sm btn-primary" type="button">Export CSV</button>
-            <button id="btnPlanningPieceExportCsv" class="btn btn-sm" type="button">Export FAB Piece Details CSV</button>
-            <button id="btnPlanningPauseExportCsv" class="btn btn-sm" type="button">Export Pause Details CSV</button>
-            <button id="btnPlanningReworkExportCsv" class="btn btn-sm" type="button">Export Worker Rework Labor CSV</button>
-            <button id="btnPlanningReworkSummaryCsv" class="btn btn-sm" type="button">Export Unique Rework Labor CSV</button>
+            <button id="btnPlanningCombinedExportCsv" class="btn btn-sm btn-primary" type="button">Export Combined CSV</button>
           </div>
         </div>
         <div class="card-body">
@@ -302,21 +298,253 @@
             </div>
           </div>
           <p class="muted" id="planningExportHint" style="margin-top: 10px">
-            Includes production status, completion dates, labor hours, and associated QA/QC notes. Uses America/Chicago business-date boundaries. Date range includes active tanks plus tanks with relevant production activity in the selected range.
+            One row per tank. Uses America/Chicago business-date boundaries.
           </p>
-          <p class="muted" id="planningPieceExportHint" style="margin-top: 8px">
-            Exports one row per fabrication piece, including status, production hours, labor hours, and QA/QC information.
-            Piece labor is attributed to individual pieces and may overlap. Use the tank-level report for unique labor totals.
-          </p>
-          <p class="muted" id="planningPauseExportHint" style="margin-top: 8px">
-            Exports recorded production interruptions, including pause reasons, affected pieces, start and end times, and pause durations.
-            Pause duration is not employee labor time. Incomplete historical durations are left blank.
-          </p>
-          <p class="muted" id="planningReworkExportHint" style="margin-top: 8px">
-            Exports recorded worker correction labor, excluding QA/QC waiting and inspection time.
-            Rework labor is already included in manufacturing labor totals. Do not add it to Total Labor Hours again.
-            Event-attributed rework hours may overlap across correction events. Use the unique rework labor summary for deduplicated totals.
-          </p>
+          <details id="planningDetailedReports" style="margin-top: 14px">
+            <summary style="cursor:pointer;font-weight:600">Individual Detailed Reports</summary>
+            <div class="toolbar" style="margin-top:10px;flex-wrap:wrap;gap:8px">
+              <button id="btnPlanningExportCsv" class="btn btn-sm" type="button">Tank Production Planning CSV</button>
+              <button id="btnPlanningPieceExportCsv" class="btn btn-sm" type="button">FAB Piece Details CSV</button>
+              <button id="btnPlanningPauseExportCsv" class="btn btn-sm" type="button">Production Pause Details CSV</button>
+              <button id="btnPlanningReworkExportCsv" class="btn btn-sm" type="button">Worker Rework Labor CSV</button>
+              <button id="btnPlanningReworkSummaryCsv" class="btn btn-sm" type="button">Unique Rework Labor CSV</button>
+            </div>
+            <p class="muted" id="planningPieceExportHint" style="margin-top: 8px">
+              Detailed CSVs remain available for event-level analysis. Includes associated QA/QC notes. Piece labor may overlap; use tank-level or unique rework summary for deduplicated totals. Pause duration is not employee labor. Rework labor is already included in manufacturing labor totals. Do not add it to Total Labor Hours again.
+            </p>
+            <p class="muted" id="planningPauseExportHint" style="display:none"></p>
+            <p class="muted" id="planningReworkExportHint" style="display:none"></p>
+          </details>
+        </div>
+      </section>
+
+      <section class="card manager-card" id="planningAutoExportSection">
+        <div class="card-header">
+          <div class="card-header-main">
+            <h2 class="card-title">Automatic Production Planning Export</h2>
+            <p class="card-kicker">
+              Configure non-secret schedule preferences and export format. Live SharePoint and scheduling remain deployment-controlled and disabled until separately approved.
+            </p>
+          </div>
+          <div class="toolbar">
+            <button id="btnAutoExportRefresh" class="btn btn-sm" type="button">Refresh</button>
+            <button id="btnAutoExportSave" class="btn btn-sm btn-primary" type="button">Save Settings</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="split split-2" style="gap: 16px; align-items: start">
+            <div>
+              <h3 class="manager-subcard-title" style="margin-top:0">Automation status</h3>
+              <p id="autoExportStatusLabel" class="muted">Loading…</p>
+              <p id="autoExportStatusDetail" class="muted" style="margin-top:4px"></p>
+              <label class="pw-inline manager-checkbox" style="margin-top:10px;display:inline-flex">
+                <input id="autoExportRequestedEnabled" type="checkbox" />
+                Request automation (does not activate scheduler)
+              </label>
+            </div>
+            <div>
+              <h3 class="manager-subcard-title" style="margin-top:0">SharePoint connection</h3>
+              <p id="autoExportSharePointStatus" class="muted">Loading…</p>
+              <p id="autoExportDestinationDisplay" class="muted" style="margin-top:4px"></p>
+              <button id="btnAutoExportValidateConnection" class="btn btn-sm" type="button" style="margin-top:8px">Validate Connection</button>
+            </div>
+          </div>
+
+          <hr style="border:none;border-top:1px solid rgba(0,0,0,0.08);margin:18px 0" />
+
+          <div class="split split-2" style="gap: 16px; align-items: start">
+            <div>
+              <h3 class="manager-subcard-title" style="margin-top:0">Daily schedule</h3>
+              <label class="pw-inline manager-checkbox" style="display:inline-flex;margin-bottom:8px">
+                <input id="autoExportDailyEnabled" type="checkbox" />
+                Daily export enabled
+              </label>
+              <div class="field" style="max-width:180px">
+                <label for="autoExportDailyTime">Export time</label>
+                <input id="autoExportDailyTime" type="time" />
+              </div>
+            </div>
+            <div>
+              <h3 class="manager-subcard-title" style="margin-top:0">Weekly schedule</h3>
+              <label class="pw-inline manager-checkbox" style="display:inline-flex;margin-bottom:8px">
+                <input id="autoExportWeeklyEnabled" type="checkbox" />
+                Weekly export enabled
+              </label>
+              <div class="split split-2" style="gap:12px;max-width:360px">
+                <div class="field">
+                  <label for="autoExportWeeklyDay">Day of week</label>
+                  <select id="autoExportWeeklyDay">
+                    <option>Sunday</option>
+                    <option>Monday</option>
+                    <option>Tuesday</option>
+                    <option>Wednesday</option>
+                    <option>Thursday</option>
+                    <option>Friday</option>
+                    <option>Saturday</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="autoExportWeeklyTime">Export time</label>
+                  <input id="autoExportWeeklyTime" type="time" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="split split-2" style="gap: 16px; margin-top: 16px; align-items: end; max-width: 640px">
+            <div class="field">
+              <label for="autoExportTimezone">Timezone</label>
+              <input id="autoExportTimezone" type="text" value="America/Chicago" />
+            </div>
+            <div class="field">
+              <label for="autoExportScope">Export scope</label>
+              <select id="autoExportScope">
+                <option value="active_snapshot">Active tanks</option>
+                <option value="recently_completed">Recently completed tanks</option>
+                <option value="hybrid_snapshot">Hybrid snapshot</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="autoExportRecentDays">Recent completed window (days)</label>
+              <input id="autoExportRecentDays" type="number" min="0" max="3660" value="30" />
+            </div>
+          </div>
+
+          <div class="split split-2" style="gap: 16px; margin-top: 12px; max-width: 640px; align-items: end">
+            <div class="field" style="max-width:320px">
+              <label for="autoExportFormat">Export format</label>
+              <select id="autoExportFormat">
+                <option value="combined_csv">Combined CSV — 1 file</option>
+                <option value="detailed_csv_package">Detailed CSV Package — 5 files</option>
+              </select>
+            </div>
+            <label class="pw-inline manager-checkbox" style="display:inline-flex">
+              <input id="autoExportWriteHistory" type="checkbox" checked />
+              Write history package
+            </label>
+            <label class="pw-inline manager-checkbox" style="display:inline-flex">
+              <input id="autoExportWriteLatest" type="checkbox" checked />
+              Write latest package
+            </label>
+          </div>
+
+          <div style="margin-top:18px">
+            <h3 class="manager-subcard-title">Package contents</h3>
+            <p id="autoExportPackageDescription" class="muted" style="margin-bottom:8px">
+              Combined CSV includes all five report areas in one file (one row per tank).
+            </p>
+            <ul id="autoExportPackageList" class="muted" style="margin:0;padding-left:1.2rem">
+              <li>Combined Production Planning</li>
+            </ul>
+          </div>
+
+          <div style="margin-top:18px">
+            <h3 class="manager-subcard-title">Export monitoring</h3>
+            <div id="autoExportStatusPanel" class="muted" style="display:grid;gap:4px">
+              <div>Health: <span id="autoExportHealthBadge">unavailable</span></div>
+              <div>Requested automation: <span id="autoExportRequestedStatus">unavailable</span></div>
+              <div>Effective automation: <span id="autoExportEffectiveStatus">unavailable</span></div>
+              <div>Activation: <span id="autoExportActivationMode">unavailable</span></div>
+              <div>Destination: <span id="autoExportMonDestination">unavailable</span></div>
+              <div>Export format: <span id="autoExportMonFormat">unavailable</span></div>
+              <div>Next daily: <span id="autoExportNextDaily">unavailable</span></div>
+              <div>Next weekly: <span id="autoExportNextWeekly">unavailable</span></div>
+              <div>Next scheduled (active): <span id="autoExportNextScheduled">unavailable</span></div>
+              <div>Last successful: <span id="autoExportLastSuccess">unavailable</span></div>
+              <div>Last failed / partial: <span id="autoExportLastFailed">unavailable</span></div>
+              <div>Next eligible retry: <span id="autoExportNextRetry">unavailable</span></div>
+              <div>Consecutive failures: <span id="autoExportConsecutiveFailures">0</span></div>
+              <div>Last attempted: <span id="autoExportLastAttempted">unavailable</span></div>
+              <div>Last successful scheduled: <span id="autoExportLastScheduledSuccess">unavailable</span></div>
+              <div>Last failed scheduled: <span id="autoExportLastScheduledFailed">unavailable</span></div>
+              <div>Latest package: <span id="autoExportLatestPackage">unavailable</span></div>
+              <div>Files / tanks: <span id="autoExportCounts">unavailable</span></div>
+              <div>Last error: <span id="autoExportLastError">unavailable</span></div>
+            </div>
+            <p id="autoExportScheduleNote" class="muted" style="margin-top:8px"></p>
+            <p id="autoExportHealthNote" class="muted" style="margin-top:4px"></p>
+          </div>
+
+          <div style="margin-top:18px">
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;justify-content:space-between">
+              <h3 class="manager-subcard-title" style="margin:0">Export History</h3>
+              <button id="btnAutoExportHistoryRefresh" class="btn btn-sm" type="button">Refresh</button>
+            </div>
+            <div class="split split-2" style="gap:8px;margin-top:8px;max-width:920px;align-items:end">
+              <div class="field">
+                <label for="autoExportHistStatus">Status</label>
+                <select id="autoExportHistStatus">
+                  <option value="">All</option>
+                  <option value="SUCCESS">SUCCESS</option>
+                  <option value="FAILED">FAILED</option>
+                  <option value="PARTIAL">PARTIAL</option>
+                  <option value="SKIPPED">SKIPPED</option>
+                  <option value="RETRYING">RETRYING</option>
+                  <option value="RUNNING">RUNNING</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="autoExportHistTrigger">Trigger</label>
+                <select id="autoExportHistTrigger">
+                  <option value="">All</option>
+                  <option value="MANUAL">MANUAL</option>
+                  <option value="DAILY">DAILY</option>
+                  <option value="WEEKLY">WEEKLY</option>
+                  <option value="SCHEDULED">SCHEDULED</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="autoExportHistFormat">Format</label>
+                <select id="autoExportHistFormat">
+                  <option value="">All</option>
+                  <option value="combined_csv">Combined CSV</option>
+                  <option value="detailed_csv_package">Detailed package</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="autoExportHistDest">Destination</label>
+                <select id="autoExportHistDest">
+                  <option value="">All</option>
+                  <option value="local">Local</option>
+                  <option value="sharepoint">SharePoint</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-wrap table-scroll manager-table-wrap" style="margin-top:10px;max-height:320px">
+              <table class="manager-table" id="autoExportHistoryTable">
+                <thead>
+                  <tr>
+                    <th>When</th>
+                    <th>Trigger</th>
+                    <th>Format</th>
+                    <th>Dest</th>
+                    <th>Status</th>
+                    <th>Tanks</th>
+                    <th>Files</th>
+                    <th>Duration</th>
+                    <th>Attempts</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="autoExportHistoryBody">
+                  <tr><td colspan="10" class="muted">Loading…</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="toolbar" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+              <button id="btnAutoExportHistPrev" class="btn btn-sm" type="button">Previous</button>
+              <span id="autoExportHistPage" class="muted">Page 1</span>
+              <button id="btnAutoExportHistNext" class="btn btn-sm" type="button">Next</button>
+            </div>
+            <pre id="autoExportHistoryDetail" class="muted" style="margin-top:10px;white-space:pre-wrap;font-size:0.85rem;max-height:240px;overflow:auto;display:none"></pre>
+          </div>
+
+          <div class="toolbar" style="margin-top:16px;flex-wrap:wrap;gap:8px">
+            <button id="btnAutoExportPreview" class="btn btn-sm" type="button">Preview Export</button>
+            <button id="btnAutoExportRun" class="btn btn-sm" type="button">Run Export Now</button>
+          </div>
+          <div class="toastline manager-alert" id="autoExportHint" style="margin-top:10px"></div>
+          <pre id="autoExportPreviewOut" class="muted" style="margin-top:10px;white-space:pre-wrap;font-size:0.85rem;max-height:220px;overflow:auto"></pre>
         </div>
       </section>
 
@@ -959,7 +1187,7 @@
     <script src="/machine-dashboard.js?v=13"></script>
     <script src="/team-dashboard.js?v=7"></script>
     <script src="/alert-sound.js?v=session-1"></script>
-    <script src="/manager.js?v=47"></script>
+    <script src="/manager.js?v=50"></script>
     <script>
       document.addEventListener('DOMContentLoaded', () => {
         if (window.FactoryI18n) {

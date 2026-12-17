@@ -13,14 +13,33 @@ const DEFAULTS = Object.freeze({
   recentCompletedDays: 30,
   writeDated: true,
   writeLatest: true,
+  writeHistory: true,
   latestFilename: 'production-planning-latest.csv',
   datedFilenamePattern: 'history/production-planning-YYYY-MM-DD.csv',
   historyDirName: 'history',
+  // Phase 4.1 five-file package (single-file path remains available via packageMode=false)
+  packageMode: true,
+  packageLatestFilenames: Object.freeze({
+    tank: 'production-planning-latest.csv',
+    piece: 'production-planning-pieces-latest.csv',
+    pause: 'production-planning-pauses-latest.csv',
+    rework: 'production-planning-rework-latest.csv',
+    rework_summary: 'production-planning-rework-summary-latest.csv',
+    combined: 'production-planning-combined-latest.csv',
+  }),
+  // Phase 4.3.1 — runtime default; persisted settings may override. Package callers
+  // without an explicit format still generate the five-file package for compatibility.
+  exportFormat: 'detailed_csv_package',
   maxAttempts: 3,
   initialBackoffMs: 1000,
   lockTtlMs: 15 * 60 * 1000,
   metadataDir: null, // set at runtime
   localDirectory: null, // set at runtime
+  // Phase 4.2 SharePoint live gates (all disabled by default)
+  sharepointLiveEnabled: false,
+  sharepointAuthLiveEnabled: false,
+  sharepointValidateLiveEnabled: false,
+  sharepointUploadLiveEnabled: false,
 });
 
 function parseBool(v, fallback) {
@@ -68,12 +87,41 @@ function loadPlanningExportConfig(overrides = {}) {
     recentCompletedDays: Number(process.env.PLANNING_EXPORT_RECENT_DAYS || DEFAULTS.recentCompletedDays),
     writeDated: parseBool(process.env.PLANNING_EXPORT_WRITE_DATED, DEFAULTS.writeDated),
     writeLatest: parseBool(process.env.PLANNING_EXPORT_WRITE_LATEST, DEFAULTS.writeLatest),
+    writeHistory: parseBool(process.env.PLANNING_EXPORT_WRITE_HISTORY, DEFAULTS.writeHistory),
+    packageMode: parseBool(process.env.PLANNING_EXPORT_PACKAGE_MODE, DEFAULTS.packageMode),
     latestFilename: String(process.env.PLANNING_EXPORT_LATEST_FILENAME || DEFAULTS.latestFilename).trim(),
+    packageLatestFilenames: { ...DEFAULTS.packageLatestFilenames },
+    exportFormat: String(
+      process.env.PLANNING_EXPORT_FORMAT || overrides.exportFormat || DEFAULTS.exportFormat
+    )
+      .trim()
+      .toLowerCase(),
     maxAttempts: Number(process.env.PLANNING_EXPORT_MAX_ATTEMPTS || DEFAULTS.maxAttempts),
     initialBackoffMs: Number(process.env.PLANNING_EXPORT_BACKOFF_MS || DEFAULTS.initialBackoffMs),
     lockTtlMs: Number(process.env.PLANNING_EXPORT_LOCK_TTL_MS || DEFAULTS.lockTtlMs),
+    sharepointLiveEnabled: parseBool(process.env.SHAREPOINT_LIVE_ENABLED, DEFAULTS.sharepointLiveEnabled),
+    sharepointAuthLiveEnabled: parseBool(
+      process.env.SHAREPOINT_AUTH_LIVE_ENABLED,
+      DEFAULTS.sharepointAuthLiveEnabled
+    ),
+    sharepointValidateLiveEnabled: parseBool(
+      process.env.SHAREPOINT_VALIDATE_LIVE_ENABLED,
+      DEFAULTS.sharepointValidateLiveEnabled
+    ),
+    sharepointUploadLiveEnabled: parseBool(
+      process.env.SHAREPOINT_UPLOAD_LIVE_ENABLED,
+      DEFAULTS.sharepointUploadLiveEnabled
+    ),
     ...overrides,
   };
+
+  // Force/manual options never enable SharePoint live gates via env overrides alone in job code;
+  // still clamp here if master live is false.
+  if (!cfg.sharepointLiveEnabled) {
+    cfg.sharepointAuthLiveEnabled = false;
+    cfg.sharepointValidateLiveEnabled = false;
+    cfg.sharepointUploadLiveEnabled = false;
+  }
 
   if (!['daily', 'weekly'].includes(cfg.frequency)) {
     const err = new Error('frequency must be daily or weekly');
@@ -117,6 +165,14 @@ function loadPlanningExportConfig(overrides = {}) {
     err.retryable = false;
     throw err;
   }
+  const format = String(cfg.exportFormat || DEFAULTS.exportFormat).trim().toLowerCase();
+  if (!['combined_csv', 'detailed_csv_package'].includes(format)) {
+    const err = new Error('exportFormat must be combined_csv or detailed_csv_package');
+    err.code = 'invalid_config';
+    err.retryable = false;
+    throw err;
+  }
+  cfg.exportFormat = format;
 
   return cfg;
 }

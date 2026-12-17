@@ -1,32 +1,38 @@
 # EXAMPLE ONLY — NOT AN ACTIVE GITHUB ACTIONS WORKFLOW
 # Location intentionally outside .github/workflows/ so GitHub will NOT execute it.
 #
-# Preferred production scheduler: GitHub Actions (same family as neon-backup.yml).
-# Production activation is NOT approved.
+# Phase 4.4 architecture:
+#   External UTC poll (e.g. */15)
+#     -> node scripts/production-planning-export-cli.js --scheduler-tick
+#     -> Persistent settings (timezone America/Chicago, daily + weekly)
+#     -> Due occurrence evaluation (independent daily + weekly)
+#     -> Persistent lock + scheduled_execution_key / occurrence base
+#     -> Existing package export engine (combined_csv | detailed_csv_package)
+#     -> Destination adapter (local or mock SharePoint; live gated off)
 #
 # Design notes:
-# - GitHub Actions cron is UTC and commonly starts late (minutes, sometimes longer).
-# - Do not rely on an exact 23:00 America/Chicago minute match.
-# - Schedule the workflow more frequently (for example every 15 minutes) and let
-#   the job runner decide whether the local occurrence is due, using persisted
-#   settings (timezone, localTime, frequency, weeklyDay).
-# - CST = UTC-6, CDT = UTC-5. 23:00 America/Chicago is 05:00 UTC in winter and
-#   04:00 UTC in summer. Frequent UTC polling plus timezone-aware gating avoids
-#   deploying code when the local clock changes.
-# - Duplicate invocations are prevented by scheduled_execution_key + SUCCESS uniqueness.
-# - Missed-schedule recovery: if the local scheduled time has passed on the same
-#   local day/week and no SUCCESS exists for that key, the job may still run.
-# - workflow_dispatch supports a future authorized manual trigger.
-# - Automatic export remains disabled by default in settings.
+# - GitHub Actions cron is UTC and often starts late. Do NOT encode 23:00 America/Chicago
+#   as a single UTC cron minute — poll frequently and let the tick decide.
+# - CST = UTC-6, CDT = UTC-5. Frequent polling avoids deploying DST-specific cron.
+# - Duplicate prevention: occurrence base (daily:tz:ymd / weekly:tz:week:day) + SUCCESS.
+# - Missed-run recovery: bounded catch_up_window_minutes; snapshot as_of = actual run time.
+# - Dual schedules: daily and weekly may both be due in one tick; each has its own identity.
+# - Automatic export remains disabled by default. Deployment gates required:
+#     PLANNING_EXPORT_SCHEDULER_ENABLED
+#     PLANNING_EXPORT_AUTO_ENABLED
+# - Live SharePoint gates remain false until a later approved phase.
 # - Secrets: dedicated machine token / DATABASE_URL. Never a manager password.
-# - Keep the existing local database guard on development CLI paths.
-# - A separate explicitly authorized production execution path is required later
-#   (PLANNING_EXPORT_ALLOW_PRODUCTION=true plus machine authentication).
+# - Certificate private keys for Graph app auth must stay outside source control.
+# - workflow_dispatch is for authorized operators; schedule block stays commented.
 #
-# Expected precision: best-effort within the polling interval plus Actions delay,
-# not second-accurate. Idempotency keys, not wall-clock equality, prevent duplicates.
+# Activation procedure (future owner approval only):
+# 1. Apply proposed PostgreSQL migrations for jobs/locks/settings.
+# 2. Set deployment gates intentionally.
+# 3. Copy this file into .github/workflows/ only after approval.
+# 4. Uncomment schedule + remove `if: false`.
+# 5. Deactivation: set PLANNING_EXPORT_SCHEDULER_ENABLED=false and/or re-disable workflow.
 
-name: Production Planning Export (EXAMPLE — DISABLED)
+name: Production Planning Export Scheduler (EXAMPLE — DISABLED)
 
 on:
   workflow_dispatch:
@@ -37,14 +43,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: production-planning-export
+  group: production-planning-export-scheduler
   cancel-in-progress: false
 
 jobs:
-  export:
-    if: false # hard-disabled example
+  scheduler-tick:
+    if: false # hard-disabled example — Phase 4.4 does not activate scheduling
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -54,11 +60,17 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Run export job (placeholder)
+      - name: Scheduler tick (placeholder)
         env:
           PLANNING_EXPORT_JOB_TOKEN: ${{ secrets.PLANNING_EXPORT_JOB_TOKEN }}
           DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          PLANNING_EXPORT_SCHEDULER_ENABLED: 'false'
           PLANNING_EXPORT_AUTO_ENABLED: 'false'
+          SHAREPOINT_LIVE_ENABLED: 'false'
+          SHAREPOINT_AUTH_LIVE_ENABLED: 'false'
+          SHAREPOINT_UPLOAD_LIVE_ENABLED: 'false'
+          PLANNING_EXPORT_ALLOW_PRODUCTION: 'false'
         run: |
-          echo "Example only. Production execution path is not authorized in Phase 3.1."
+          echo "Example only. Phase 4.4 prepares the tick CLI; production scheduling is not authorized."
+          echo "Intended command: node scripts/production-planning-export-cli.js --scheduler-tick"
           exit 1

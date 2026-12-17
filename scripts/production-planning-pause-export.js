@@ -325,7 +325,11 @@ function createProductionPlanningPauseExport(pool, deps = {}) {
       };
     }
 
-    const tankReport = await planningExport.buildReport({ startDate, endDate, scope });
+    // Phase 4.1: optional shared tank report keeps package files on one eligible population.
+    const tankReport =
+      options.tankReport && options.tankReport.ok
+        ? options.tankReport
+        : await planningExport.buildReport({ startDate, endDate, scope });
     if (!tankReport.ok) return tankReport;
     const tankRows = (tankReport.body && tankReport.body.rows) || [];
     const tankIds = tankRows.map((r) => Number(r._meta && r._meta.tank_id)).filter((n) => Number.isInteger(n) && n > 0);

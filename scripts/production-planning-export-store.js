@@ -68,22 +68,38 @@ function createFileMetadataStore(options = {}) {
       job_id: partial.job_id || newJobId(),
       trigger_type: partial.trigger_type || 'MANUAL',
       scheduled_execution_key: partial.scheduled_execution_key || null,
+      occurrence_base: partial.occurrence_base || null,
+      schedule_type: partial.schedule_type || null,
+      scheduled_local: partial.scheduled_local || null,
       request_id: partial.request_id || crypto.randomUUID(),
       scheduled_for: partial.scheduled_for || null,
       started_at: null,
       finished_at: null,
+      snapshot_as_of: partial.snapshot_as_of || null,
       export_scope: partial.export_scope || null,
+      export_format: partial.export_format || null,
       start_date: partial.start_date || null,
       end_date: partial.end_date || null,
       destination_provider: partial.destination_provider || 'local',
+      destination_identity: partial.destination_identity || null,
       output_filename: null,
       output_path: null,
       latest_filename: null,
       latest_path: null,
+      history_dir: null,
       row_count: null,
+      eligible_tank_count: null,
+      piece_count: null,
+      pause_event_count: null,
+      rework_event_count: null,
+      package_file_count: null,
+      file_names: null,
+      file_sizes: null,
+      file_hashes: null,
       file_size_bytes: null,
       sha256: null,
       latest_sha256: null,
+      publication_verified: null,
       duration_ms: null,
       attempt_count: 0,
       max_attempts: partial.max_attempts || 3,
@@ -92,6 +108,12 @@ function createFileMetadataStore(options = {}) {
       dated_delivered: false,
       latest_delivered: false,
       error_message: null,
+      error_code: null,
+      error_category: null,
+      error_disposition: null,
+      next_eligible_retry_at: null,
+      recovered_from_job_id: partial.recovered_from_job_id || null,
+      missed_recovery: !!partial.missed_recovery,
       initiated_by: partial.initiated_by || null,
       dry_run: !!partial.dry_run,
       lock_owner: null,
@@ -126,22 +148,93 @@ function createFileMetadataStore(options = {}) {
   }
 
   async function listJobs(limit = 50) {
+    const result = await queryJobs({ limit, offset: 0 });
+    return result.jobs;
+  }
+
+  /**
+   * Phase 4.5 — filtered, paginated job history query.
+   * Hard caps prevent unbounded reads.
+   */
+  async function queryJobs(filters = {}) {
     await ensureDirs();
     const names = await fsp.readdir(jobsDir);
-    const jobs = [];
+    let jobs = [];
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
       const job = await readJson(path.join(jobsDir, name));
       if (job) jobs.push(job);
     }
+
+    const status = filters.status ? String(filters.status).toUpperCase() : null;
+    const trigger = filters.trigger_type ? String(filters.trigger_type).toUpperCase() : null;
+    const scheduleType = filters.schedule_type ? String(filters.schedule_type).toLowerCase() : null;
+    const format = filters.export_format ? String(filters.export_format).toLowerCase() : null;
+    const dest = filters.destination_provider
+      ? String(filters.destination_provider).toLowerCase()
+      : null;
+    const fromMs = filters.from ? Date.parse(filters.from) : null;
+    const toMs = filters.to ? Date.parse(filters.to) : null;
+    const includeDryRun = filters.include_dry_run === true;
+
+    jobs = jobs.filter((j) => {
+      if (!includeDryRun && j.dry_run) return false;
+      if (status) {
+        if (status === 'RETRYING' && j.status !== STATUS.RETRY_PENDING) return false;
+        if (status !== 'RETRYING' && String(j.status || '').toUpperCase() !== status) return false;
+      }
+      if (trigger === 'DAILY' || trigger === 'WEEKLY') {
+        if (String(j.trigger_type || '').toUpperCase() !== 'SCHEDULED') return false;
+        if (String(j.schedule_type || '').toLowerCase() !== trigger.toLowerCase()) return false;
+      } else if (trigger && String(j.trigger_type || '').toUpperCase() !== trigger) {
+        return false;
+      }
+      if (scheduleType && String(j.schedule_type || '').toLowerCase() !== scheduleType) return false;
+      if (format && String(j.export_format || '').toLowerCase() !== format) return false;
+      if (dest && String(j.destination_provider || '').toLowerCase() !== dest) return false;
+      const created = Date.parse(j.created_at || j.started_at || 0);
+      if (Number.isFinite(fromMs) && Number.isFinite(created) && created < fromMs) return false;
+      if (Number.isFinite(toMs) && Number.isFinite(created) && created > toMs) return false;
+      return true;
+    });
+
     jobs.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-    return jobs.slice(0, Math.max(1, Number(limit) || 50));
+    const total = jobs.length;
+    const limit = Math.min(200, Math.max(1, Number(filters.limit) || 25));
+    const offset = Math.max(0, Number(filters.offset) || 0);
+    return {
+      jobs: jobs.slice(offset, offset + limit),
+      total,
+      limit,
+      offset,
+      has_more: offset + limit < total,
+    };
   }
 
   async function findSuccessfulScheduled(key) {
     if (!key) return null;
     const jobs = await listJobs(500);
     return jobs.find((j) => j.scheduled_execution_key === key && j.status === STATUS.SUCCESS && !j.dry_run) || null;
+  }
+
+  /**
+   * Phase 4.4 — match any SUCCESS for the same schedule occurrence base
+   * (daily:tz:ymd or weekly:tz:week:day), including legacy keys without :fmt=.
+   * Prevents a mid-day format/destination settings change from re-firing the slot.
+   */
+  async function findSuccessfulOccurrence(occurrenceBase) {
+    if (!occurrenceBase) return null;
+    const { matchesOccurrenceBase } = require('./production-planning-export-schedule');
+    const jobs = await listJobs(500);
+    return (
+      jobs.find(
+        (j) =>
+          j.status === STATUS.SUCCESS &&
+          !j.dry_run &&
+          String(j.trigger_type || '').toUpperCase() === 'SCHEDULED' &&
+          matchesOccurrenceBase(j.scheduled_execution_key, occurrenceBase)
+      ) || null
+    );
   }
 
   async function getLastSuccessful() {
@@ -278,13 +371,29 @@ function createFileMetadataStore(options = {}) {
         update_audit: null,
       };
     }
-    return { ...SETTINGS_DEFAULTS, ...stored };
+    const merged = { ...SETTINGS_DEFAULTS, ...stored };
+    // Preserve prior five-file package behavior for settings blobs saved before export_format existed.
+    if (stored.export_format == null && stored.exportFormat == null) {
+      merged.export_format = 'detailed_csv_package';
+    }
+    return merged;
   }
 
   async function updateSettings(patch = {}, audit = {}) {
     await ensureDirs();
     const current = await getSettings();
-    const validated = validatePlanningExportSettings({ ...current, ...patch });
+    const normalizedPatch = { ...(patch || {}) };
+    // Legacy local_time updates should move dual schedule times unless those are explicit.
+    if (normalizedPatch.local_time != null || normalizedPatch.localTime != null) {
+      const legacy = normalizedPatch.local_time || normalizedPatch.localTime;
+      if (normalizedPatch.daily_export_time == null && normalizedPatch.dailyExportTime == null) {
+        normalizedPatch.daily_export_time = legacy;
+      }
+      if (normalizedPatch.weekly_export_time == null && normalizedPatch.weeklyExportTime == null) {
+        normalizedPatch.weekly_export_time = legacy;
+      }
+    }
+    const validated = validatePlanningExportSettings({ ...current, ...normalizedPatch });
     const next = {
       ...validated,
       updated_at: new Date().toISOString(),
@@ -308,7 +417,9 @@ function createFileMetadataStore(options = {}) {
     updateJob,
     getJob,
     listJobs,
+    queryJobs,
     findSuccessfulScheduled,
+    findSuccessfulOccurrence,
     getLastSuccessful,
     recordAttempt,
     recordSuccess,

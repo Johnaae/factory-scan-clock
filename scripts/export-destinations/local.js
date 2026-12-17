@@ -225,11 +225,292 @@ function createLocalDestination(options = {}) {
     return result;
   }
 
+  /**
+   * Phase 4.1 package delivery contract.
+   * Per-file writes use atomic rename. Five independent renames are NOT one filesystem
+   * transaction; package integrity is enforced with a completion marker and staging.
+   */
+  async function deliverPackage({
+    files,
+    manifest,
+    historyDir,
+    writeDated = true,
+    writeLatest = true,
+    replaceLatest = true,
+    cfg = {},
+    failAfterFile = null,
+    failBeforeLatest = false,
+    simulateInterrupt = false,
+    expectedFileCount = null,
+  }) {
+    const baseDir = resolveBaseDir(cfg);
+    await fsp.mkdir(baseDir, { recursive: true });
+
+    const list = Array.isArray(files) ? files : [];
+    const expectedCount =
+      expectedFileCount != null
+        ? Number(expectedFileCount)
+        : list.length === 1
+          ? 1
+          : 5;
+    if (![1, 5].includes(expectedCount) || list.length !== expectedCount) {
+      const err = new Error(
+        `Package must contain exactly ${expectedCount} customer-facing CSV file(s), got ${list.length}.`
+      );
+      err.code = 'package_file_count';
+      err.retryable = false;
+      throw err;
+    }
+
+    const runId = (manifest && manifest.export_run_id) || `pkg_${Date.now()}`;
+    const stagingRoot = path.join(baseDir, '.staging', runId);
+    await fsp.mkdir(stagingRoot, { recursive: true });
+
+    const staged = [];
+    try {
+      for (const file of list) {
+        const name = assertSafeRelativePath(file.filename);
+        const body = String(file.csvText == null ? '' : file.csvText);
+        const hash = crypto.createHash('sha256').update(body, 'utf8').digest('hex');
+        if (file.sha256 && file.sha256 !== hash) {
+          const err = new Error(`Checksum mismatch staging ${file.filename}`);
+          err.code = 'checksum_mismatch';
+          err.retryable = false;
+          throw err;
+        }
+        const stagedPath = path.join(stagingRoot, path.basename(name));
+        await fsp.writeFile(stagedPath, body, 'utf8');
+        const verify = await fileSha256(stagedPath);
+        if (verify !== hash) {
+          const err = new Error(`Staged checksum mismatch for ${file.filename}`);
+          err.code = 'checksum_mismatch';
+          err.retryable = true;
+          throw err;
+        }
+        staged.push({
+          ...file,
+          filename: path.basename(name),
+          latestFilename: file.latestFilename || file.latest_filename,
+          stagedPath,
+          sha256: hash,
+          bytes: Buffer.byteLength(body, 'utf8'),
+        });
+      }
+
+      const manifestBody = `${JSON.stringify(manifest || {}, null, 2)}\n`;
+      const manifestPath = path.join(stagingRoot, 'manifest.json');
+      await fsp.writeFile(manifestPath, manifestBody, 'utf8');
+
+      if (simulateInterrupt) {
+        const err = new Error('Simulated interrupt after staging, before publication.');
+        err.code = 'publication_interrupted';
+        err.retryable = true;
+        throw err;
+      }
+
+      const result = {
+        ok: false,
+        provider,
+        delivery_status: 'PENDING',
+        history_dir: null,
+        dated_delivered: false,
+        latest_delivered: false,
+        files: [],
+        manifest_path: null,
+        completion_marker: null,
+        previous_latest_preserved: !replaceLatest,
+      };
+
+      if (writeDated) {
+        const histRel = String(historyDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+        if (!histRel || histRel.includes('..')) {
+          const err = new Error('Invalid package history directory.');
+          err.code = 'invalid_destination';
+          err.retryable = false;
+          throw err;
+        }
+        const histAbs = path.join(baseDir, ...histRel.split('/'));
+        await fsp.mkdir(histAbs, { recursive: true });
+
+        // Idempotent: identical checksum package already complete → treat as success.
+        const markerPath = path.join(histAbs, '.package-complete.json');
+        if (fs.existsSync(markerPath)) {
+          const prior = JSON.parse(await fsp.readFile(markerPath, 'utf8'));
+          const priorFiles = (prior.files || []).map((f) => f.sha256).join(',');
+          const nextFiles = staged.map((f) => f.sha256).join(',');
+          if (priorFiles === nextFiles && prior.export_run_id) {
+            result.ok = true;
+            result.delivery_status = 'COMPLETE';
+            result.dated_delivered = true;
+            result.history_dir = histRel;
+            result.completion_marker = markerPath;
+            result.duplicate_historical_package = true;
+            result.files = prior.files || [];
+            result.latest_delivered = !replaceLatest;
+            await fsp.rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
+            return result;
+          }
+        }
+
+        for (let i = 0; i < staged.length; i += 1) {
+          const file = staged[i];
+          if (failAfterFile != null && i >= Number(failAfterFile)) {
+            const err = new Error(`Simulated publication failure after file index ${failAfterFile}.`);
+            err.code = 'partial_package_publication';
+            err.retryable = true;
+            err.delivery = {
+              ...result,
+              delivery_status: 'PARTIAL',
+              dated_delivered: i > 0,
+              files: result.files.slice(),
+            };
+            throw err;
+          }
+          const finalPath = path.join(histAbs, file.filename);
+          const body = await fsp.readFile(file.stagedPath, 'utf8');
+          if (fs.existsSync(finalPath)) {
+            const existing = await fileSha256(finalPath);
+            if (existing !== file.sha256) {
+              await atomicWrite(finalPath, body);
+            }
+          } else {
+            await atomicWrite(finalPath, body);
+          }
+          const written = await fileSha256(finalPath);
+          if (written !== file.sha256) {
+            const err = new Error(`Historical checksum mismatch for ${file.filename}`);
+            err.code = 'checksum_mismatch';
+            err.retryable = true;
+            throw err;
+          }
+          result.files.push({
+            key: file.key,
+            filename: file.filename,
+            path: finalPath,
+            sha256: file.sha256,
+            bytes: file.bytes,
+            row_count: file.row_count,
+            column_count: file.column_count,
+          });
+        }
+
+        const histManifest = path.join(histAbs, 'manifest.json');
+        await atomicWrite(histManifest, manifestBody);
+        result.manifest_path = histManifest;
+
+        const marker = {
+          export_run_id: runId,
+          completed_at: new Date().toISOString(),
+          history_dir: histRel,
+          files: result.files.map((f) => ({
+            key: f.key,
+            filename: f.filename,
+            sha256: f.sha256,
+            bytes: f.bytes,
+            row_count: f.row_count,
+            column_count: f.column_count,
+          })),
+        };
+        await atomicWrite(markerPath, `${JSON.stringify(marker, null, 2)}\n`);
+        result.completion_marker = markerPath;
+        result.history_dir = histRel;
+        result.dated_delivered = true;
+      }
+
+      if (writeLatest && replaceLatest) {
+        if (failBeforeLatest) {
+          const err = new Error('Simulated publication failure after historical package, before latest replacement.');
+          err.code = 'partial_package_publication';
+          err.retryable = true;
+          err.delivery = {
+            ...result,
+            delivery_status: 'PARTIAL',
+            dated_delivered: !!result.dated_delivered,
+            latest_delivered: false,
+            previous_latest_preserved: true,
+          };
+          throw err;
+        }
+        const latestFiles = [];
+        for (const file of staged) {
+          const latestName = assertSafeRelativePath(file.latestFilename || `${path.parse(file.filename).name}-latest.csv`);
+          const latestPath = path.join(baseDir, latestName);
+          const body = await fsp.readFile(file.stagedPath, 'utf8');
+          await atomicWrite(latestPath, body);
+          const latestHash = await fileSha256(latestPath);
+          if (latestHash !== file.sha256) {
+            const err = new Error(`Latest checksum mismatch for ${latestName}`);
+            err.code = 'checksum_mismatch';
+            err.retryable = true;
+            throw err;
+          }
+          latestFiles.push({
+            key: file.key,
+            latest_filename: latestName.replace(/\\/g, '/'),
+            latest_path: latestPath,
+            sha256: latestHash,
+          });
+        }
+        const packageLatestMarker = path.join(baseDir, 'production-planning-package-latest.marker.json');
+        await atomicWrite(
+          packageLatestMarker,
+          `${JSON.stringify(
+            {
+              export_run_id: runId,
+              updated_at: new Date().toISOString(),
+              files: latestFiles,
+              history_dir: result.history_dir,
+            },
+            null,
+            2
+          )}\n`
+        );
+        result.latest_delivered = true;
+        result.latest_files = latestFiles;
+        result.package_latest_marker = packageLatestMarker;
+      } else if (writeLatest && !replaceLatest) {
+        result.latest_delivered = false;
+        result.previous_latest_preserved = true;
+      }
+
+      const datedOk = !writeDated || result.dated_delivered;
+      const latestOk = !writeLatest || result.latest_delivered || !replaceLatest;
+      result.ok = datedOk && latestOk;
+      result.delivery_status = result.ok ? 'COMPLETE' : 'PARTIAL';
+      if (!result.ok) {
+        const err = new Error('Package delivery incomplete.');
+        err.code = 'partial_delivery';
+        err.retryable = true;
+        err.delivery = result;
+        throw err;
+      }
+
+      await fsp.rm(stagingRoot, { recursive: true, force: true }).catch(() => {});
+      return result;
+    } catch (err) {
+      // Leave staging for recovery inspection; do not claim complete.
+      if (!err.delivery) {
+        err.delivery = {
+          ok: false,
+          provider,
+          delivery_status: 'FAILED',
+          staging_dir: stagingRoot,
+          dated_delivered: false,
+          latest_delivered: false,
+        };
+      } else {
+        err.delivery.staging_dir = stagingRoot;
+      }
+      throw err;
+    }
+  }
+
   return {
     provider,
     validateConfig,
     verifyConnection,
     deliver,
+    deliverPackage,
   };
 }
 
