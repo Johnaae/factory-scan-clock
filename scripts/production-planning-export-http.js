@@ -7,33 +7,53 @@
 
 const path = require('path');
 const os = require('os');
-const { createFileMetadataStore } = require('./production-planning-export-store');
+const { createFileMetadataStore, createUnavailableMetadataStore } = require('./production-planning-export-store');
 const { createPlanningExportDashboardService } = require('./production-planning-export-dashboard-service');
 const { createPlanningExportHistoryService } = require('./production-planning-export-history-service');
 const { createProductionPlanningExportJob } = require('./production-planning-export-job');
 const { createPlanningExportRuntime } = require('./production-planning-export-runtime');
 const { generatePlanningExportPackage } = require('./production-planning-export-package');
-const { loadPlanningExportConfig } = require('./production-planning-export-config');
+const {
+  loadPlanningExportConfig,
+  isProductionPersistentStoreRequired,
+} = require('./production-planning-export-config');
 const { isLocalHost, isNeonUrl, parseDatabaseUrl } = require('./db-config');
 
 function resolveMetadataDir() {
   const cfg = loadPlanningExportConfig({});
-  return (
-    process.env.PLANNING_EXPORT_META_DIR ||
-    cfg.metadataDir ||
-    path.join(process.env.TEMP || process.env.TMP || os.tmpdir(), 'planning-export-jobs')
-  );
+  return process.env.PLANNING_EXPORT_META_DIR || cfg.metadataDir || path.join(os.tmpdir(), 'planning-export-jobs');
+}
+
+function resolveDashboardStore(options = {}) {
+  if (options.store) return options.store;
+  if (isProductionPersistentStoreRequired(options.env || process.env)) {
+    // Production persistent storage remains gated until approved PostgreSQL migrations.
+    // Do not silently fall back to Vercel /tmp or any ephemeral filesystem store.
+    return createUnavailableMetadataStore();
+  }
+  return createFileMetadataStore({ directory: options.metadataDir || resolveMetadataDir() });
+}
+
+function sanitizeDashboardErrorMessage(err) {
+  const raw = String((err && err.message) || 'Request failed');
+  if (/ENOENT|EACCES|EROFS|EPERM|mkdir|\\var\\task|\/var\/task|no such file or directory/i.test(raw)) {
+    return 'Automatic export dashboard storage is unavailable.';
+  }
+  if (/postgres(ql)?:\/\//i.test(raw) || /BEGIN (RSA |OPENSSH )?PRIVATE KEY/i.test(raw)) {
+    return 'Automatic export dashboard request failed.';
+  }
+  return raw.slice(0, 400);
 }
 
 function createDefaultDashboardService(options = {}) {
   const metaDir = options.metadataDir || resolveMetadataDir();
-  const store = options.store || createFileMetadataStore({ directory: metaDir });
+  const store = resolveDashboardStore(options);
   const cfg = loadPlanningExportConfig({
     metadataDir: metaDir,
     localDirectory:
       options.localDirectory ||
       process.env.PLANNING_EXPORT_LOCAL_DIR ||
-      path.join(process.env.TEMP || process.env.TMP || os.tmpdir(), 'planning-export'),
+      path.join(os.tmpdir(), 'planning-export'),
   });
 
   let jobApi = options.jobApi || null;
@@ -103,7 +123,7 @@ function registerProductionPlanningExportSettingsRoutes(app, deps = {}) {
     return res.status(status).json({
       ok: false,
       error: err.code || 'request_failed',
-      message: String(err.message || 'Request failed').slice(0, 400),
+      message: sanitizeDashboardErrorMessage(err),
     });
   }
 
@@ -337,4 +357,6 @@ function registerProductionPlanningExportSettingsRoutes(app, deps = {}) {
 module.exports = {
   registerProductionPlanningExportSettingsRoutes,
   createDefaultDashboardService,
+  resolveDashboardStore,
+  sanitizeDashboardErrorMessage,
 };

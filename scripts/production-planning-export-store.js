@@ -8,8 +8,10 @@
 
 const fsp = require('fs').promises;
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
 const { SETTINGS_DEFAULTS, validatePlanningExportSettings } = require('./production-planning-export-settings');
+const { isApplicationDirectory } = require('./production-planning-export-config');
 
 const STATUS = Object.freeze({
   PENDING: 'PENDING',
@@ -22,7 +24,15 @@ const STATUS = Object.freeze({
 });
 
 function createFileMetadataStore(options = {}) {
-  const rootDir = path.resolve(options.directory || path.join(process.cwd(), 'tmp-exports', 'planning-export-jobs'));
+  const rootDir = path.resolve(
+    options.directory || path.join(os.tmpdir(), 'planning-export-jobs')
+  );
+  if (process.env.VERCEL && isApplicationDirectory(rootDir) && !rootDir.startsWith(path.resolve(os.tmpdir()))) {
+    const err = new Error('Export metadata cannot be stored in the application directory.');
+    err.code = 'readonly_filesystem';
+    err.retryable = false;
+    throw err;
+  }
   const jobsDir = path.join(rootDir, 'jobs');
   const locksDir = path.join(rootDir, 'locks');
   const settingsFile = path.join(rootDir, 'settings.json');
@@ -433,7 +443,65 @@ function createFileMetadataStore(options = {}) {
   };
 }
 
+function unavailableError(message) {
+  const err = new Error(message || 'Persistent export storage is not configured.');
+  err.code = 'persistence_not_configured';
+  err.status = 503;
+  err.retryable = false;
+  return err;
+}
+
+/**
+ * Read-only placeholder used when production PostgreSQL metadata tables are not yet
+ * approved/applied. Never writes files and never pretends ephemeral storage is durable.
+ */
+function createUnavailableMetadataStore() {
+  const defaults = () => ({
+    ...SETTINGS_DEFAULTS,
+    updated_at: null,
+    updated_by: null,
+    update_reason: null,
+    update_audit: null,
+  });
+  const rejectWrite = async () => {
+    throw unavailableError('Persistent export storage is not configured.');
+  };
+  return {
+    adapter: 'unavailable',
+    available: false,
+    STATUS,
+    async getSettings() {
+      return defaults();
+    },
+    updateSettings: rejectWrite,
+    async listJobs() {
+      return [];
+    },
+    async queryJobs(filters = {}) {
+      const limit = Math.min(100, Math.max(1, Number(filters.limit) || 25));
+      const offset = Math.max(0, Number(filters.offset) || 0);
+      return { jobs: [], total: 0, limit, offset, has_more: false };
+    },
+    async getJob() {
+      return null;
+    },
+    createJob: rejectWrite,
+    updateJob: rejectWrite,
+    acquireLock: rejectWrite,
+    renewLock: rejectWrite,
+    releaseLock: rejectWrite,
+    recoverStaleJobs: async () => ({ recovered: 0 }),
+    findSuccessfulScheduled: async () => null,
+    findSuccessfulOccurrence: async () => null,
+    getLastSuccessful: async () => null,
+    recordAttempt: rejectWrite,
+    recordSuccess: rejectWrite,
+    recordFailure: rejectWrite,
+  };
+}
+
 module.exports = {
   STATUS,
   createFileMetadataStore,
+  createUnavailableMetadataStore,
 };

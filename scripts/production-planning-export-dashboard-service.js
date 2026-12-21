@@ -313,11 +313,13 @@ function createPlanningExportDashboardService(deps = {}) {
     err.code = 'settings_store_unavailable';
     throw err;
   }
+  const persistenceUnavailable = store.adapter === 'unavailable' || store.available === false;
   const persistence = {
     adapter: store.adapter || 'unknown',
-    available: true,
-    note:
-      store.adapter === 'filesystem'
+    available: !persistenceUnavailable,
+    note: persistenceUnavailable
+      ? 'Persistent settings: Not configured. Production requires approved PostgreSQL metadata tables. Temporary filesystem storage is not used for production settings, scheduler locks, or export job history.'
+      : store.adapter === 'filesystem'
         ? 'Local file-backed settings (development). Production should use PostgreSQL settings table after approved migration.'
         : store.adapter === 'postgres'
           ? 'PostgreSQL settings singleton'
@@ -405,17 +407,13 @@ function createPlanningExportDashboardService(deps = {}) {
 
   async function getSettingsBundle(actor) {
     assertManagerActor(actor);
-    if (!persistence.available) {
-      return {
-        ok: false,
-        error: 'settings_store_unavailable',
-        message: 'Persistent settings storage is unavailable.',
-        persistence,
-      };
-    }
     const gates = deploymentGates();
     const requested = await readRequestedSettings();
     const built = buildEffective(requested, gates);
+    if (!persistence.available) {
+      built.automation_status = { code: 'disabled', label: 'Disabled' };
+      built.effective = { ...built.effective, automatic_export_enabled: false };
+    }
     const schedule = computeNextSchedulePreview(requested, built.effective.automatic_export_enabled);
     const packageInfo = packageContentsForFormat(requested.export_format);
     return {
@@ -438,6 +436,9 @@ function createPlanningExportDashboardService(deps = {}) {
         lastValidation: lastConnectionValidation,
       }),
       schedule,
+      scheduler_status: gates.schedulerActivationEnabled
+        ? { code: 'enabled', label: 'Enabled' }
+        : { code: 'disabled', label: 'Disabled' },
       ...built,
     };
   }
@@ -445,8 +446,8 @@ function createPlanningExportDashboardService(deps = {}) {
   async function saveSettings(actor, patch = {}, reason = null) {
     assertManagerActor(actor);
     if (!persistence.available) {
-      const err = new Error('Persistent settings storage is unavailable; settings were not saved.');
-      err.code = 'settings_store_unavailable';
+      const err = new Error('Persistent settings are not configured. Settings were not saved.');
+      err.code = 'persistence_not_configured';
       err.status = 503;
       throw err;
     }
@@ -527,12 +528,15 @@ function createPlanningExportDashboardService(deps = {}) {
     let lastSuccess = null;
     let lastFailed = null;
     let lastAttempted = null;
-    let jobsAvailable = true;
+    let jobsAvailable = persistence.available;
     let lastScheduledSuccess = null;
     let lastScheduledFailed = null;
     let consecutiveFailures = 0;
     let nextEligibleRetry = null;
     try {
+      if (!persistence.available) {
+        jobsAvailable = false;
+      } else {
       const jobs = await store.listJobs(100);
       const real = jobs.filter((j) => !j.dry_run);
       lastAttempted = jobs[0] ? sanitizeJobSummary(jobs[0]) : null;
@@ -563,6 +567,7 @@ function createPlanningExportDashboardService(deps = {}) {
       lastFailed = sanitizeJobSummary(lastFailed);
       lastScheduledSuccess = sanitizeJobSummary(lastScheduledSuccess);
       lastScheduledFailed = sanitizeJobSummary(lastScheduledFailed);
+      }
     } catch (_e) {
       jobsAvailable = false;
     }
@@ -606,6 +611,7 @@ function createPlanningExportDashboardService(deps = {}) {
         weekly_export_enabled: bundle.requested.weekly_export_enabled,
         catch_up_window_minutes: bundle.requested.catch_up_window_minutes,
       },
+      scheduler_status: bundle.scheduler_status || { code: 'disabled', label: 'Disabled' },
     };
   }
 
@@ -783,6 +789,13 @@ function createPlanningExportDashboardService(deps = {}) {
       const err = new Error('Run Export Now rate limit exceeded.');
       err.code = 'rate_limited';
       err.status = 429;
+      throw err;
+    }
+
+    if (!persistence.available) {
+      const err = new Error('Persistent export storage is not configured. Run Export Now is unavailable.');
+      err.code = 'persistence_not_configured';
+      err.status = 503;
       throw err;
     }
 

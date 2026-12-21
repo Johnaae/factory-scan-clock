@@ -135,8 +135,8 @@ function parseCsv(text) {
       html.includes('Production Planning Export') &&
         html.includes('associated QA/QC notes') &&
         html.includes('Export Combined CSV') &&
-        html.includes('manager.js?v=50'),
-      'Manager page mentions QA/QC notes, Combined CSV, and cache-bust v50'
+        html.includes('manager.js?v=51'),
+      'Manager page mentions QA/QC notes, Combined CSV, and cache-bust v51'
     );
     ok(
       js.includes('exportProductionPlanningCsv') && js.includes('/api/manager/production-planning-export.csv'),

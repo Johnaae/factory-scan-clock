@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('path');
+const os = require('os');
 
 const DEFAULTS = Object.freeze({
   automaticExportEnabled: false,
@@ -68,10 +69,56 @@ function normalizeWeeklyDay(v) {
   return map[s] || null;
 }
 
+/**
+ * Writable temporary root for local/dev export files only.
+ * Never fall back to process.cwd() — on Vercel that is /var/task (read-only).
+ * Vercel /tmp is acceptable only for ephemeral scratch, never production persistence.
+ */
+function resolveWritableExportTempRoot() {
+  const fromEnv = String(process.env.TEMP || process.env.TMP || process.env.TMPDIR || '').trim();
+  if (fromEnv) return fromEnv;
+  return os.tmpdir();
+}
+
+function isPathInsideDir(targetPath, dirPath) {
+  const target = path.resolve(String(targetPath || ''));
+  const dir = path.resolve(String(dirPath || ''));
+  if (!target || !dir) return false;
+  const rel = path.relative(dir, target);
+  return rel === '' || (!!rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function isApplicationDirectory(targetPath) {
+  return isPathInsideDir(targetPath, process.cwd());
+}
+
+/**
+ * Production dashboard persistence must use approved PostgreSQL tables.
+ * Filesystem metadata is local-development only and must never become a silent
+ * production fallback (Vercel /tmp is ephemeral and per-instance).
+ */
+function isProductionPersistentStoreRequired(env = process.env) {
+  if (env && env.VERCEL) return true;
+  const nodeEnv = String((env && env.NODE_ENV) || '').trim().toLowerCase();
+  if (nodeEnv === 'production') return true;
+  const raw = env && env.DATABASE_URL;
+  if (raw) {
+    try {
+      const { isLocalHost, isNeonUrl, parseDatabaseUrl } = require('./db-config');
+      if (isNeonUrl(raw)) return true;
+      const host = parseDatabaseUrl(raw).host;
+      if (host && !isLocalHost(host)) return true;
+    } catch (_err) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function loadPlanningExportConfig(overrides = {}) {
-  const cwd = process.cwd();
-  const defaultMeta = path.join(process.env.TEMP || process.env.TMP || path.join(cwd, 'tmp-exports'), 'planning-export-jobs');
-  const defaultOut = path.join(process.env.TEMP || process.env.TMP || path.join(cwd, 'tmp-exports'), 'planning-export');
+  const tempRoot = resolveWritableExportTempRoot();
+  const defaultMeta = path.join(tempRoot, 'planning-export-jobs');
+  const defaultOut = path.join(tempRoot, 'planning-export');
 
   const cfg = {
     ...DEFAULTS,
@@ -180,4 +227,7 @@ function loadPlanningExportConfig(overrides = {}) {
 module.exports = {
   DEFAULTS,
   loadPlanningExportConfig,
+  resolveWritableExportTempRoot,
+  isApplicationDirectory,
+  isProductionPersistentStoreRequired,
 };

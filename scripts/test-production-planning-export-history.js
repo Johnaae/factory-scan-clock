@@ -459,7 +459,7 @@ const operator = { id: 'o1', username: 'op', role: 'OPERATOR' };
     // Manager UI mentions history
     const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'manager.html'), 'utf8');
     ok(html.includes('Export History') && html.includes('autoExportHealthBadge'), '41. Manager HTML has history + health');
-    ok(html.includes('manager.js?v=50'), '42. Manager cache-bust v50');
+    ok(html.includes('manager.js?v=51'), '42. Manager cache-bust v51');
 
     // H: latest preserved after partial — prior success latest still present in A
     const latestA = path.join(A.out, 'production-planning-combined-latest.csv');

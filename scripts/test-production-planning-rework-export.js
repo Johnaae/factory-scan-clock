@@ -797,7 +797,7 @@ class Client {
     ok(
       (html.includes('Worker Rework Labor CSV') || html.includes('Export Worker Rework Labor CSV')) &&
         html.includes('Do not add it to Total Labor Hours again.') &&
-        html.includes('manager.js?v=50'),
+        html.includes('manager.js?v=51'),
       'Manager Dashboard rework controls'
     );
     ok(js.includes('exportProductionPlanningReworkCsv') && js.includes('/api/manager/production-planning-rework-export.csv'), 'Manager JS wiring for rework export');

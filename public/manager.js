@@ -4465,6 +4465,28 @@ function applyAutoExportSettingsToForm(data) {
   } else {
     renderAutoExportPackageContents(req.export_format);
   }
+  const persistenceUnavailable = !!(data.persistence && data.persistence.available === false);
+  [
+    'btnAutoExportSave',
+    'btnAutoExportPreview',
+    'btnAutoExportValidateConnection',
+    'btnAutoExportRun',
+    'autoExportRequestedEnabled',
+    'autoExportDailyEnabled',
+    'autoExportWeeklyEnabled',
+    'autoExportDailyTime',
+    'autoExportWeeklyTime',
+    'autoExportWeeklyDay',
+    'autoExportTimezone',
+    'autoExportScope',
+    'autoExportRecentDays',
+    'autoExportWriteHistory',
+    'autoExportWriteLatest',
+    'autoExportFormat',
+  ].forEach((id) => {
+    const control = el(id);
+    if (control) control.disabled = persistenceUnavailable;
+  });
   autoExportDirty.value = false;
   autoExportSnapshot = data;
 }
@@ -4473,7 +4495,9 @@ async function loadAutoExportStatus() {
   if (!autoExportSection) return;
   const { res, data } = await apiJson('/api/manager/production-planning-export/status');
   if (!res.ok || !data.ok) {
-    setAutoExportHint((data && data.message) || 'Could not load export status.', 'error');
+    const msg = (data && data.message) || 'Could not load export status.';
+    setAutoExportHint(msg, 'error');
+    markAutoExportDashboardUnavailable(msg);
     return;
   }
   const el = (id) => document.getElementById(id);
@@ -4596,7 +4620,11 @@ async function loadAutoExportHistory() {
   const { res, data } = await apiJson(`/api/manager/production-planning-export/jobs?${qs.toString()}`);
   const body = document.getElementById('autoExportHistoryBody');
   if (!res.ok || !data.ok) {
-    if (body) body.innerHTML = `<tr><td colspan="10" class="muted">${escapeHtml((data && data.message) || 'Could not load history.')}</td></tr>`;
+    if (body) {
+      body.innerHTML = `<tr><td colspan="10" class="muted">${escapeHtml(
+        (data && data.message) || 'Export history is unavailable until persistent storage is configured.'
+      )}</td></tr>`;
+    }
     return;
   }
   autoExportHistoryState.total = data.total || 0;
@@ -4604,6 +4632,11 @@ async function loadAutoExportHistory() {
   const pageEl = document.getElementById('autoExportHistPage');
   if (pageEl) {
     pageEl.textContent = `Page ${page} · ${data.total || 0} total`;
+  }
+  if (data.history_available === false) {
+    body.innerHTML =
+      '<tr><td colspan="10" class="muted">Export history is unavailable until persistent storage is configured.</td></tr>';
+    return;
   }
   if (!data.jobs || !data.jobs.length) {
     body.innerHTML = '<tr><td colspan="10" class="muted">No export executions yet.</td></tr>';
@@ -4701,22 +4734,44 @@ async function retryAutoExportExecution(jobId, recoverPartial) {
   await loadAutoExportHistory();
 }
 
+function markAutoExportDashboardUnavailable(message) {
+  const el = (id) => document.getElementById(id);
+  if (el('autoExportStatusLabel')) el('autoExportStatusLabel').textContent = 'Disabled';
+  if (el('autoExportStatusDetail')) {
+    el('autoExportStatusDetail').textContent = message || 'Persistent settings: Not configured';
+  }
+  if (el('autoExportSharePointStatus')) el('autoExportSharePointStatus').textContent = 'Not configured';
+  if (el('autoExportHealthBadge')) el('autoExportHealthBadge').textContent = 'unavailable';
+  if (el('autoExportEffectiveStatus')) el('autoExportEffectiveStatus').textContent = 'Disabled';
+  if (el('autoExportActivationMode')) el('autoExportActivationMode').textContent = 'disabled';
+  const body = document.getElementById('autoExportHistoryBody');
+  if (body) {
+    body.innerHTML =
+      '<tr><td colspan="10" class="muted">Export history is unavailable until persistent storage is configured.</td></tr>';
+  }
+}
+
 async function loadAutoExportSettings() {
   if (!autoExportSection) return;
   setAutoExportHint('Loading settings…');
   const { res, data } = await apiJson('/api/manager/production-planning-export/settings');
   if (!res.ok || !data.ok) {
-    setAutoExportHint((data && data.message) || 'Could not load automatic export settings.', 'error');
+    const msg = (data && data.message) || 'Could not load automatic export settings.';
+    setAutoExportHint(msg, 'error');
+    markAutoExportDashboardUnavailable(msg);
     return;
   }
   applyAutoExportSettingsToForm(data);
   await loadAutoExportStatus();
   await loadAutoExportHistory();
+  const persistenceUnavailable = !!(data.persistence && data.persistence.available === false);
   setAutoExportHint(
-    data.persistence && data.persistence.note
-      ? `Loaded. ${data.persistence.note}`
-      : 'Settings loaded. Effective automation remains disabled until deployment gates are enabled.',
-    'ok'
+    persistenceUnavailable
+      ? data.persistence.note || 'Persistent settings: Not configured'
+      : data.persistence && data.persistence.note
+        ? `Loaded. ${data.persistence.note}`
+        : 'Settings loaded. Effective automation remains disabled until deployment gates are enabled.',
+    persistenceUnavailable ? undefined : 'ok'
   );
 }
 
@@ -4747,7 +4802,7 @@ async function saveAutoExportSettings() {
     body: JSON.stringify(payload),
   });
   if (!res.ok || !data.ok) {
-    setAutoExportHint((data && data.message) || 'Save failed.', 'error');
+    setAutoExportHint((data && data.message) || 'Save failed. Settings were not saved.', 'error');
     return;
   }
   applyAutoExportSettingsToForm(data);

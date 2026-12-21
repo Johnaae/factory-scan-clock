@@ -166,7 +166,7 @@ function createPlanningExportHistoryService(deps = {}) {
   const localDirectory = path.resolve(
     deps.localDirectory ||
       process.env.PLANNING_EXPORT_LOCAL_DIR ||
-      path.join(process.env.TEMP || process.env.TMPDIR || require('os').tmpdir(), 'planning-export')
+      path.join(require('os').tmpdir(), 'planning-export')
   );
   const retryLimiter = deps.retryLimiter || createRateLimiter({ windowMs: 60 * 1000, max: 8 });
 
@@ -206,12 +206,25 @@ function createPlanningExportHistoryService(deps = {}) {
       limit,
       offset,
     };
+    if (store.adapter === 'unavailable' || store.available === false) {
+      return {
+        ok: true,
+        history_available: false,
+        message: 'Export history is unavailable until persistent storage is configured.',
+        total: 0,
+        limit,
+        offset,
+        has_more: false,
+        jobs: [],
+      };
+    }
     const result =
       typeof store.queryJobs === 'function'
         ? await store.queryJobs(filters)
         : { jobs: (await store.listJobs(limit + offset)).slice(offset, offset + limit), total: null, limit, offset };
     return {
       ok: true,
+      history_available: true,
       total: result.total != null ? result.total : result.jobs.length,
       limit: result.limit || limit,
       offset: result.offset || offset,
@@ -274,6 +287,27 @@ function createPlanningExportHistoryService(deps = {}) {
   async function getHealth(actor, options = {}) {
     assertCapability(actor, CAPABILITIES.VIEW_HISTORY);
     const now = options.now ? new Date(options.now) : new Date();
+    if (store.adapter === 'unavailable' || store.available === false) {
+      const requested = validatePlanningExportSettings(SETTINGS_DEFAULTS);
+      const gates = loadDeploymentGates(env);
+      return {
+        ok: true,
+        health: {
+          code: 'NOT_CONFIGURED',
+          label: 'Not configured',
+          reason: 'Export monitoring is unavailable until persistent storage is configured.',
+        },
+        consecutive_failures: 0,
+        next_eligible_retry: null,
+        next_daily: nextHint('daily', requested, now).next_local || null,
+        next_weekly: nextHint('weekly', requested, now).next_local || null,
+        automation_status: { code: 'disabled', label: 'Disabled' },
+        scheduler_status: gates.schedulerActivationEnabled
+          ? { code: 'enabled', label: 'Enabled' }
+          : { code: 'disabled', label: 'Disabled' },
+        note: 'Persistent export history is not configured.',
+      };
+    }
     const requested = await readSettings();
     const gates = loadDeploymentGates(env);
     const automation = computeAutomationStatus(requested, gates);
