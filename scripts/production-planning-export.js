@@ -330,6 +330,49 @@ function createProductionPlanningExport(pool, deps = {}) {
     return STATUS.UNKNOWN;
   }
 
+  function assignmentTimeMs(row) {
+    const raw = row && (row.installed_at || row.cancelled_at || row.assigned_at || row.created_at);
+    const ms = raw ? new Date(raw).getTime() : NaN;
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  /**
+   * One tank can have many bulkhead assignments. Aggregate live rows for CSV
+   * summary fields without multiplying tank rows. A single live assignment
+   * keeps the previous DISTINCT ON / latest-row semantics.
+   */
+  function aggregateBulkheadAssignments(rows) {
+    const list = Array.isArray(rows) ? rows.slice() : [];
+    if (!list.length) return null;
+    const live = list.filter((r) => {
+      const st = normStatus(r && r.status);
+      return st === 'assigned' || st === 'installed';
+    });
+    if (live.length === 1) return live[0];
+    if (live.length > 1) {
+      const allInstalled = live.every((r) => normStatus(r.status) === 'installed');
+      let installedAt = null;
+      if (allInstalled && live.every((r) => r.installed_at)) {
+        installedAt = live.reduce((latest, r) => {
+          if (!latest) return r.installed_at;
+          return new Date(r.installed_at).getTime() > new Date(latest).getTime() ? r.installed_at : latest;
+        }, null);
+      }
+      return {
+        status: allInstalled ? 'installed' : 'assigned',
+        assigned_at: live[0].assigned_at || null,
+        installed_at: installedAt,
+        cancelled_at: null,
+      };
+    }
+    list.sort((a, b) => {
+      const dt = assignmentTimeMs(b) - assignmentTimeMs(a);
+      if (dt) return dt;
+      return Number(b.id || 0) - Number(a.id || 0);
+    });
+    return list[0];
+  }
+
   function buildFlags(tank, ctx) {
     const flags = new Set();
     const longest = Number(ctx.longest_session_hours || 0);
@@ -584,14 +627,22 @@ function createProductionPlanningExport(pool, deps = {}) {
     if (!tankIds.length) return map;
     try {
       const { rows } = await pool.query(
-        `SELECT DISTINCT ON (tank_id)
-                tank_id, status, assigned_at, installed_at, cancelled_at
+        `SELECT id, tank_id, status, assigned_at, installed_at, cancelled_at, created_at
          FROM bulkhead_assignments
          WHERE tank_id = ANY($1::bigint[])
-         ORDER BY tank_id, COALESCE(installed_at, cancelled_at, assigned_at, created_at) DESC, id DESC`,
+         ORDER BY tank_id, id`,
         [tankIds]
       );
-      for (const r of rows) map.set(Number(r.tank_id), r);
+      const byTank = new Map();
+      for (const r of rows) {
+        const tid = Number(r.tank_id);
+        if (!byTank.has(tid)) byTank.set(tid, []);
+        byTank.get(tid).push(r);
+      }
+      for (const [tid, list] of byTank) {
+        const aggregated = aggregateBulkheadAssignments(list);
+        if (aggregated) map.set(tid, aggregated);
+      }
     } catch (_err) {
       // Optional table on older DBs.
     }

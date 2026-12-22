@@ -510,7 +510,9 @@ function tankBulkheadLine(t) {
   if (!b || !Array.isArray(b.installed) || !b.installed.length) return '';
   const nums = b.installed.map((x) => x.bulkhead_number).filter(Boolean).join(', ');
   if (!nums) return '';
-  return `<div class="tank-bulkhead-line" style="font-size:12px;font-weight:700;color:#0f766e;margin-top:3px">Bulkhead: ${escapeHtml(nums)}</div>`;
+  const count = b.installed.length;
+  const label = count === 1 ? `Bulkhead: ${nums}` : `Bulkheads: ${count} — ${nums}`;
+  return `<div class="tank-bulkhead-line" style="font-size:12px;font-weight:700;color:#0f766e;margin-top:3px">${escapeHtml(label)}</div>`;
 }
 
 function tankStatusBadge(t) {
@@ -602,21 +604,38 @@ function renderTankProductionStatusCell(t) {
   return html + tankBulkheadLine(t);
 }
 
+function bulkheadInstallStatusLabel(status) {
+  const st = String(status || '').toLowerCase();
+  if (st === 'installed') return 'Installed';
+  if (st === 'assigned') return 'Assigned';
+  return status || '—';
+}
+
 function renderTankReportBulkheadItem(data) {
   const bs = data && data.bulkhead_state;
   const installs = bs && Array.isArray(bs.installs) ? bs.installs : [];
   const tankId = data && data.tank ? data.tank.id : null;
   if (!installs.length) return '';
-  const lines = installs.map((i) => escapeHtml(i.bulkhead_number)).join(', ');
-  const undoBtn =
-    tankId != null
-      ? `<button type="button" class="btn-secondary btn-sm" data-undo-bulkhead-tank="${Number(
-          tankId
-        )}" style="margin-top:8px">Remove Bulkhead (Manager)</button>`
-      : '';
+  const rows = installs
+    .map((i) => {
+      const bits = [
+        escapeHtml(i.bulkhead_number || '—'),
+        escapeHtml(bulkheadInstallStatusLabel(i.status)),
+      ];
+      if (i.installed_at) bits.push(escapeHtml(fmtIso(i.installed_at)));
+      if (i.notes) bits.push(escapeHtml(i.notes));
+      const undoBtn =
+        tankId != null && i.bulkhead_id != null
+          ? `<button type="button" class="btn-secondary btn-sm" data-undo-bulkhead-tank="${Number(
+              tankId
+            )}" data-undo-bulkhead-id="${Number(i.bulkhead_id)}" style="margin-left:8px">Remove Bulkhead (Manager)</button>`
+          : '';
+      return `<div class="tank-report-bulkhead-row" style="margin-top:6px">${bits.join(' — ')}${undoBtn}</div>`;
+    })
+    .join('');
   return `<div class="tank-report-bulkhead" style="margin-top:10px;padding:10px;border:1px solid #99f6e4;border-radius:10px;background:#f0fdfa">
-    <strong style="color:#0f766e">Bulkhead:</strong> ${lines}
-    ${undoBtn}
+    <strong style="color:#0f766e">Bulkheads: ${installs.length}</strong>
+    ${rows}
   </div>`;
 }
 
@@ -2771,6 +2790,7 @@ async function openTankReport(id) {
   tankReportBody.querySelectorAll('[data-undo-bulkhead-tank]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const tankId = Number(btn.getAttribute('data-undo-bulkhead-tank'));
+      const bulkheadId = Number(btn.getAttribute('data-undo-bulkhead-id'));
       if (!Number.isInteger(tankId) || tankId <= 0) return;
       const reason = window.prompt('Reason for removing this bulkhead from the tank (required):', '');
       if (reason == null) return;
@@ -2779,11 +2799,13 @@ async function openTankReport(id) {
         return;
       }
       try {
+        const payload = { reason: String(reason).trim() };
+        if (Number.isInteger(bulkheadId) && bulkheadId > 0) payload.bulkhead_id = bulkheadId;
         const res = await fetch(`/api/manager/tanks/${tankId}/undo-bulkhead`, {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify({ reason: String(reason).trim() }),
+          body: JSON.stringify(payload),
         });
         const body = await res.json().catch(() => ({}));
         if (!res.ok || !body.ok) {

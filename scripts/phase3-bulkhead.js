@@ -1153,7 +1153,7 @@ function createPhase3Bulkhead(pool, helpers = {}) {
     );
     for (const r of rows) {
       const k = Number(r.tank_id);
-      if (!map.has(k)) map.set(k, { installed: [] });
+      if (!map.has(k)) map.set(k, { installed: [], installed_count: 0 });
       const diameter = r.diameter_ft != null ? Number(r.diameter_ft) : null;
       map.get(k).installed.push({
         bulkhead_id: Number(r.bulkhead_id),
@@ -1166,6 +1166,9 @@ function createPhase3Bulkhead(pool, helpers = {}) {
         installed_at: r.installed_at || null,
         status: r.status,
       });
+    }
+    for (const summary of map.values()) {
+      summary.installed_count = summary.installed.length;
     }
     return map;
   }
@@ -1182,7 +1185,8 @@ function createPhase3Bulkhead(pool, helpers = {}) {
 
   /**
    * Install an available bulkhead onto a tank (Assembly kiosk).
-   * Does not change tank status. One live bulkhead per tank; one tank per bulkhead.
+   * Does not change tank status. A tank may have multiple live bulkheads.
+   * Each physical bulkhead may have only one live assignment.
    */
   async function installBulkheadOnTank(body = {}, performedBy = 'assembly_kiosk') {
     if (!(await isReady())) return notReady();
@@ -1203,23 +1207,24 @@ function createPhase3Bulkhead(pool, helpers = {}) {
       const tank = tankRows[0];
       if (!tank || tank.deleted_at) return errResult(404, 'tank_not_found', 'Tank not found.');
 
-      const { rows: tankLive } = await client.query(
-        `SELECT a.id, b.bulkhead_number FROM bulkhead_assignments a
-         JOIN bulkheads b ON b.id = a.bulkhead_id
-         WHERE a.tank_id = $1 AND a.status IN ('assigned', 'installed') LIMIT 1`,
-        [tankId]
+      const bh = await lockBulkhead(client, bulkheadId);
+      if (!bh) return errResult(404, 'not_found', 'Bulkhead not found.');
+
+      const { rows: alreadyOnTank } = await client.query(
+        `SELECT a.id FROM bulkhead_assignments a
+         WHERE a.bulkhead_id = $1 AND a.tank_id = $2 AND a.status IN ('assigned', 'installed')
+         LIMIT 1`,
+        [bulkheadId, tankId]
       );
-      if (tankLive.length) {
+      if (alreadyOnTank.length) {
         return errResult(
           409,
-          'tank_has_bulkhead',
-          `Tank ${tank.tank_number} already has Bulkhead ${tankLive[0].bulkhead_number}. Remove it in Manager before installing another.`,
-          { tank_number: tank.tank_number, bulkhead_number: tankLive[0].bulkhead_number }
+          'bulkhead_already_on_tank',
+          `Bulkhead ${bh.bulkhead_number} is already assigned to Tank ${tank.tank_number}.`,
+          { bulkhead_number: bh.bulkhead_number, tank_number: tank.tank_number }
         );
       }
 
-      const bh = await lockBulkhead(client, bulkheadId);
-      if (!bh) return errResult(404, 'not_found', 'Bulkhead not found.');
       if (String(bh.inventory_status) !== 'available' || bh.installed_tank_id != null) {
         return errResult(
           409,
@@ -1247,10 +1252,19 @@ function createPhase3Bulkhead(pool, helpers = {}) {
         );
       } catch (err) {
         if (err && err.code === '23505') {
+          const constraint = String(err.constraint || '');
+          if (constraint === 'idx_bulkhead_assignments_one_live_tank') {
+            return errResult(
+              409,
+              'tank_has_bulkhead',
+              `Tank ${tank.tank_number} already has a bulkhead. Multiple bulkheads require the approved Phase 4.7.5 schema update.`,
+              { tank_number: tank.tank_number, bulkhead_number: bh.bulkhead_number }
+            );
+          }
           return errResult(
             409,
             'bulkhead_already_installed',
-            'That bulkhead or tank already has an active bulkhead assignment.',
+            `Bulkhead ${bh.bulkhead_number} already has an active assignment.`,
             { bulkhead_number: bh.bulkhead_number, tank_number: tank.tank_number }
           );
         }
@@ -1322,10 +1336,27 @@ function createPhase3Bulkhead(pool, helpers = {}) {
           `SELECT a.*, b.bulkhead_number FROM bulkhead_assignments a
            JOIN bulkheads b ON b.id = a.bulkhead_id
            WHERE a.tank_id = $1 AND a.status IN ('assigned', 'installed')
-           ORDER BY a.id DESC LIMIT 1 FOR UPDATE OF a`,
+           ORDER BY a.id DESC FOR UPDATE OF a`,
           [tankId]
         );
+        if (rows.length > 1) {
+          return errResult(
+            409,
+            'multiple_bulkheads',
+            'This tank has multiple bulkheads. Specify which bulkhead to remove.',
+            { tank_id: tankId, installed_count: rows.length }
+          );
+        }
         assignment = rows[0] || null;
+      }
+      if (
+        assignment &&
+        Number.isInteger(tankId) &&
+        tankId > 0 &&
+        assignment.tank_id != null &&
+        Number(assignment.tank_id) !== tankId
+      ) {
+        return errResult(409, 'bulkhead_not_on_tank', 'That bulkhead is not installed on this tank.');
       }
       if (!assignment) {
         return errResult(404, 'not_found', 'No installed bulkhead found for that tank.');

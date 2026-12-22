@@ -63,9 +63,20 @@ function createFileMetadataStore(options = {}) {
   }
 
   async function writeJsonAtomic(file, obj) {
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    const tmp = `${file}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
     await fsp.writeFile(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
     await fsp.rename(tmp, file);
+  }
+
+  /** Serialize settings writes so concurrent updateSettings calls cannot race atomic renames. */
+  let settingsWriteChain = Promise.resolve();
+  function enqueueSettingsWrite(fn) {
+    const run = settingsWriteChain.then(fn, fn);
+    settingsWriteChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
   }
 
   function newJobId() {
@@ -390,32 +401,34 @@ function createFileMetadataStore(options = {}) {
   }
 
   async function updateSettings(patch = {}, audit = {}) {
-    await ensureDirs();
-    const current = await getSettings();
-    const normalizedPatch = { ...(patch || {}) };
-    // Legacy local_time updates should move dual schedule times unless those are explicit.
-    if (normalizedPatch.local_time != null || normalizedPatch.localTime != null) {
-      const legacy = normalizedPatch.local_time || normalizedPatch.localTime;
-      if (normalizedPatch.daily_export_time == null && normalizedPatch.dailyExportTime == null) {
-        normalizedPatch.daily_export_time = legacy;
+    return enqueueSettingsWrite(async () => {
+      await ensureDirs();
+      const current = await getSettings();
+      const normalizedPatch = { ...(patch || {}) };
+      // Legacy local_time updates should move dual schedule times unless those are explicit.
+      if (normalizedPatch.local_time != null || normalizedPatch.localTime != null) {
+        const legacy = normalizedPatch.local_time || normalizedPatch.localTime;
+        if (normalizedPatch.daily_export_time == null && normalizedPatch.dailyExportTime == null) {
+          normalizedPatch.daily_export_time = legacy;
+        }
+        if (normalizedPatch.weekly_export_time == null && normalizedPatch.weeklyExportTime == null) {
+          normalizedPatch.weekly_export_time = legacy;
+        }
       }
-      if (normalizedPatch.weekly_export_time == null && normalizedPatch.weeklyExportTime == null) {
-        normalizedPatch.weekly_export_time = legacy;
-      }
-    }
-    const validated = validatePlanningExportSettings({ ...current, ...normalizedPatch });
-    const next = {
-      ...validated,
-      updated_at: new Date().toISOString(),
-      updated_by: audit.updated_by || null,
-      update_reason: audit.update_reason || null,
-      update_audit: {
-        changed_keys: Object.keys(patch || {}),
-        at: new Date().toISOString(),
-      },
-    };
-    await writeJsonAtomic(settingsFile, next);
-    return next;
+      const validated = validatePlanningExportSettings({ ...current, ...normalizedPatch });
+      const next = {
+        ...validated,
+        updated_at: new Date().toISOString(),
+        updated_by: audit.updated_by || null,
+        update_reason: audit.update_reason || null,
+        update_audit: {
+          changed_keys: Object.keys(patch || {}),
+          at: new Date().toISOString(),
+        },
+      };
+      await writeJsonAtomic(settingsFile, next);
+      return next;
+    });
   }
 
   return {

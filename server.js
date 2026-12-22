@@ -8536,7 +8536,11 @@ app.post(
   '/api/manager/tanks/:id/undo-bulkhead',
   bulkheadManagerRoute('undo-install', (req, auth) =>
     phase3Bulkhead.undoBulkheadInstall(
-      { tank_id: req.params.id, reason: (req.body || {}).reason },
+      {
+        tank_id: req.params.id,
+        bulkhead_id: (req.body || {}).bulkhead_id,
+        reason: (req.body || {}).reason,
+      },
       auth.username || 'manager'
     )
   )

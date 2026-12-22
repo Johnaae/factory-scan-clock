@@ -272,15 +272,16 @@ CREATE TABLE IF NOT EXISTS bulkhead_assignments (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bulkhead_assignments_one_live
   ON bulkhead_assignments (bulkhead_id) WHERE status IN ('assigned', 'installed');
-CREATE UNIQUE INDEX IF NOT EXISTS idx_bulkhead_assignments_one_live_tank
-  ON bulkhead_assignments (tank_id) WHERE status IN ('assigned', 'installed') AND tank_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_bulkhead_assignments_tank ON bulkhead_assignments (tank_id, status);
 `;
 
-/** Additive index for one live bulkhead per tank (existing DBs that already have bulkhead tables). */
+/**
+ * Phase 4.7.5: do not recreate the obsolete one-live-bulkhead-per-tank unique index.
+ * Existing databases keep that unique index until the owner-approved proposed migration
+ * drops it. Fresh installs rely on the non-unique tank lookup index already created above.
+ */
 const PHASE3_BULKHEAD_ONE_LIVE_TANK_SQL = `
-CREATE UNIQUE INDEX IF NOT EXISTS idx_bulkhead_assignments_one_live_tank
-  ON bulkhead_assignments (tank_id) WHERE status IN ('assigned', 'installed') AND tank_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bulkhead_assignments_tank ON bulkhead_assignments (tank_id, status);
 `;
 
 /**
@@ -336,7 +337,6 @@ const PHASE3_BULKHEAD_RELATIONS = [
   'idx_bulkhead_events_bh',
   'bulkhead_assignments',
   'idx_bulkhead_assignments_one_live',
-  'idx_bulkhead_assignments_one_live_tank',
   'idx_bulkhead_assignments_tank',
 ];
 

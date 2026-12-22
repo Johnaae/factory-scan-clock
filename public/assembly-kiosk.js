@@ -348,12 +348,45 @@ function teamStatusBadge(team) {
   return `<span class="ak-badge ak-badge--active">${escapeHtml(tr('ak.badge.active'))}</span>`;
 }
 
-function tankInstalledBulkhead(tank) {
-  const list =
-    tank && tank.bulkhead_summary && Array.isArray(tank.bulkhead_summary.installed)
-      ? tank.bulkhead_summary.installed
-      : [];
-  return list.length ? list[0] : null;
+function tankInstalledBulkheads(tank) {
+  return tank && tank.bulkhead_summary && Array.isArray(tank.bulkhead_summary.installed)
+    ? tank.bulkhead_summary.installed
+    : [];
+}
+
+function bulkheadStatusLabel(status) {
+  const st = String(status || '').toLowerCase();
+  if (st === 'installed') return tr('ak.bulkhead.status.installed');
+  if (st === 'assigned') return tr('ak.bulkhead.status.assigned');
+  return status || tr('ak.bulkhead.notRecorded');
+}
+
+function tankBulkheadListHtml(tank) {
+  const list = tankInstalledBulkheads(tank);
+  if (!list.length) return '';
+  const items = list
+    .map((bh, idx) => {
+      return `<div class="ak-tank-bulkhead-item">
+            <p class="ak-tank-bulkhead-title">${escapeHtml(
+              tr('ak.bulkhead.item', {
+                n: idx + 1,
+                num: bh.bulkhead_number || '',
+                status: bulkheadStatusLabel(bh.status),
+              })
+            )}</p>
+            <p class="ak-tank-bulkhead-spec">${escapeHtml(bulkheadSpecLine(bh))}</p>
+            ${
+              bh.notes
+                ? `<p class="ak-tank-bulkhead-notes">${escapeHtml(tr('ak.bulkhead.notes', { notes: bh.notes }))}</p>`
+                : ''
+            }
+          </div>`;
+    })
+    .join('');
+  return `<div class="ak-tank-bulkhead">
+            <p class="ak-tank-bulkhead-count">${escapeHtml(tr('ak.bulkhead.count', { n: list.length }))}</p>
+            ${items}
+          </div>`;
 }
 
 function bulkheadTypeDisplay(b) {
@@ -409,7 +442,8 @@ function assemblyActionButtons(tank, teamId) {
   const teamAttr = teamId != null && Number(teamId) > 0 ? ` data-team-id="${Number(teamId)}"` : '';
   const btns = [];
   const label = (key) => escapeHtml(tr(key));
-  const hasBh = Boolean(tankInstalledBulkhead(tank));
+  const bhCount = tankInstalledBulkheads(tank).length;
+  const bhBtnKey = bhCount ? 'ak.btn.addBulkhead' : 'ak.btn.installBulkhead';
   const onLunch = Boolean(tank.on_lunch);
   // On Lunch: do not offer START NEW SHIFT — RESUME lives in the Lunch slot (team actions).
   // Keep Finish / Bulkhead / Remove available from the tank row only when not on lunch pause.
@@ -422,13 +456,11 @@ function assemblyActionButtons(tank, teamId) {
     );
   }
   if (!onLunch && status === 'assembly_in_progress' && !session) {
-    if (!hasBh) {
-      btns.push(
-        `<button type="button" class="btn-primary btn-touch btn-touch--bulkhead" data-ak-action="install_bulkhead" data-tank-id="${tid}"${teamAttr} data-tank-number="${escapeHtml(
-          tank.tank_number || ''
-        )}">${label('ak.btn.installBulkhead')}</button>`
-      );
-    }
+    btns.push(
+      `<button type="button" class="btn-primary btn-touch btn-touch--bulkhead" data-ak-action="install_bulkhead" data-tank-id="${tid}"${teamAttr} data-tank-number="${escapeHtml(
+        tank.tank_number || ''
+      )}">${label(bhBtnKey)}</button>`
+    );
     btns.push(
       `<button type="button" class="btn-primary btn-touch btn-touch--complete" data-ak-action="finish" data-tank-id="${tid}"${teamAttr}>${label('ak.btn.finish')}</button>`
     );
@@ -440,13 +472,11 @@ function assemblyActionButtons(tank, teamId) {
     btns.push(
       `<button type="button" class="btn-secondary btn-touch" data-ak-action="stop" data-tank-id="${tid}"${teamAttr}>${label('ak.btn.stop')}</button>`
     );
-    if (!hasBh) {
-      btns.push(
-        `<button type="button" class="btn-primary btn-touch btn-touch--bulkhead" data-ak-action="install_bulkhead" data-tank-id="${tid}"${teamAttr} data-tank-number="${escapeHtml(
-          tank.tank_number || ''
-        )}">${label('ak.btn.installBulkhead')}</button>`
-      );
-    }
+    btns.push(
+      `<button type="button" class="btn-primary btn-touch btn-touch--bulkhead" data-ak-action="install_bulkhead" data-tank-id="${tid}"${teamAttr} data-tank-number="${escapeHtml(
+        tank.tank_number || ''
+      )}">${label(bhBtnKey)}</button>`
+    );
     btns.push(
       `<button type="button" class="btn-primary btn-touch btn-touch--complete" data-ak-action="finish" data-tank-id="${tid}"${teamAttr}>${label('ak.btn.finish')}</button>`
     );
@@ -461,7 +491,6 @@ function renderTankCard(tank, teamId) {
   const status = String(tank.status || '').toLowerCase();
   const session = tank.active_session || null;
   const active = Boolean(session) && String(session.stage || '').toUpperCase() === 'ASSEMBLY';
-  const bh = tankInstalledBulkhead(tank);
   return `<article class="ak-tank-card ${active ? 'is-active' : ''}" data-tank-id="${Number(tank.id)}">
     <div class="ak-tank-head">
       <h3 class="ak-tank-title">${escapeHtml(tankLabel(tank.tank_number))}</h3>
@@ -471,19 +500,7 @@ function renderTankCard(tank, teamId) {
       <div class="ak-metric"><span class="ak-metric-label">${escapeHtml(tr('ak.metric.duration'))}</span><span class="ak-metric-value">${escapeHtml(liveAssemblyDurationDisplay(tank))}</span></div>
       <div class="ak-metric"><span class="ak-metric-label">${escapeHtml(tr('ak.metric.labor'))}</span><span class="ak-metric-value">${escapeHtml(laborDisplay(tank))}</span></div>
     </div>
-    ${
-      bh
-        ? `<div class="ak-tank-bulkhead">
-            <p class="ak-tank-bulkhead-title">${escapeHtml(tr('ak.bulkhead.installed', { n: bh.bulkhead_number }))}</p>
-            <p class="ak-tank-bulkhead-spec">${escapeHtml(bulkheadSpecLine(bh))}</p>
-            ${
-              bh.notes
-                ? `<p class="ak-tank-bulkhead-notes">${escapeHtml(tr('ak.bulkhead.notes', { notes: bh.notes }))}</p>`
-                : ''
-            }
-          </div>`
-        : ''
-    }
+    ${tankBulkheadListHtml(tank)}
     ${
       Array.isArray(tank.assembly_other_teams) && tank.assembly_other_teams.length
         ? `<p class="ak-tank-stage">${escapeHtml(tr('ak.alsoWorking', { teams: otherTeamNames(tank.assembly_other_teams) }))}${

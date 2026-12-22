@@ -1615,8 +1615,9 @@ async function ensurePhase3BulkheadSchema(client, log = console) {
       await client.query(`SELECT set_config('statement_timeout', '20000', true)`);
       await client.query('SELECT pg_advisory_xact_lock($1)', [SCHEMA_LOCK_KEY]);
       if (!(await relationsPresent(client, PHASE3_BULKHEAD_RELATIONS))) {
-        // Base tables may already exist from an earlier pass — always apply full IF NOT EXISTS SQL,
-        // then the additive one-live-tank unique index for Assembly install uniqueness.
+        // Base tables may already exist from an earlier pass — always apply full IF NOT EXISTS SQL.
+        // Phase 4.7.5 no longer creates idx_bulkhead_assignments_one_live_tank. Dropping that
+        // unique index is a separate owner-approved migration, not an automatic startup step.
         await client.query(PHASE3_BULKHEAD_SQL);
         if (PHASE3_BULKHEAD_ONE_LIVE_TANK_SQL) await client.query(PHASE3_BULKHEAD_ONE_LIVE_TANK_SQL);
         created = true;

@@ -43,6 +43,9 @@ scripts/test-*.js
 !scripts/test-production-planning-piece-export.js
 !scripts/test-production-planning-pause-export.js
 !scripts/test-production-planning-rework-export.js
+!scripts/test-bulkhead-multi-assign.js
+!scripts/test-bulkhead-multi-migrate.js
+!scripts/test-bulkhead-multi-legacy-schema.js
 scripts/debug-*.js
 scripts/check-*.js
 scripts/cleanup-*.js
